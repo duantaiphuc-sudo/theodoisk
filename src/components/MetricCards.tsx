@@ -186,18 +186,28 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
   }
 
   // Evaluate Posture
-  const isCameraError = 
-    (postureStatus === -1 && trackingActive === false) ||
-    Boolean(postureLabel && (
-      postureLabel.toLowerCase().includes('lỗi') || 
-      postureLabel.toLowerCase().includes('error') || 
-      postureLabel.toLowerCase().includes('mất camera') ||
-      postureLabel.toLowerCase().includes('cam')
-    ));
-  const isStanding = !isCameraError && (postureStatus === 5 || Boolean(postureLabel && postureLabel.toLowerCase().includes('đứng')));
-  const isVerifying = !isCameraError && !isStanding && postureStatus === -1 && trackingActive === true;
-  const isOutOfZone = !isCameraError && !isStanding && !isVerifying && (inZone === false || Boolean(postureLabel && postureLabel.toLowerCase().includes('ngoài vùng')));
-  const isAbsent = !isCameraError && !isStanding && !isVerifying && (postureStatus === 2 || isOutOfZone || Boolean(postureLabel && postureLabel.toLowerCase().includes('vắng')));
+  const labelLower = (postureLabel || '').toLowerCase();
+  const isFaceAuthWaitingLabel =
+    labelLower.includes('xác thực') ||
+    labelLower.includes('xac thuc') ||
+    labelLower.includes('verified') ||
+    labelLower.includes('đang xác nhận') ||
+    labelLower.includes('chờ');
+
+  const isCameraError =
+    (postureStatus === -1 && trackingActive === false && !isFaceAuthWaitingLabel && labelLower !== 'chưa có dữ liệu') ||
+    Boolean(
+      postureLabel &&
+        (labelLower.includes('lỗi') ||
+          labelLower.includes('error') ||
+          labelLower.includes('mất camera') ||
+          labelLower.includes('ngắt kết nối'))
+    );
+  const isStanding = !isCameraError && (postureStatus === 5 || labelLower.includes('đứng'));
+  const isVerifying = !isCameraError && !isStanding && postureStatus === -1;
+  const isOutOfZone = !isCameraError && !isStanding && !isVerifying && (inZone === false || labelLower.includes('ngoài vùng'));
+  const isAbsent = !isCameraError && !isStanding && !isVerifying && (postureStatus === 2 || isOutOfZone || labelLower.includes('vắng'));
+  const isLongSittingAlert = !isCameraError && !isAbsent && !isVerifying && (Boolean(telemetry.longSittingAlert) || postureStatus === 4);
 
   let postureCardBg = '';
   let postureBadgeStyle = 'bg-emerald-50 text-emerald-700 border-emerald-200';
@@ -208,11 +218,11 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
     postureCardBg = 'ring-1 ring-rose-400/80';
     postureBadgeStyle = 'bg-rose-100 text-rose-800 border-rose-300 font-bold';
     postureIcon = <CameraOff className="w-5 h-5 text-rose-600" />;
-    displayedPostureLabel = postureLabel && postureLabel.toLowerCase().includes('lỗi')
-      ? (postureLabel.toLowerCase() === 'lỗi ai' ? 'Lỗi kết nối Camera' : postureLabel)
+    displayedPostureLabel = postureLabel && labelLower.includes('lỗi')
+      ? (labelLower === 'lỗi ai' ? 'Lỗi kết nối Camera' : postureLabel)
       : 'Lỗi kết nối Camera';
   } else if (isStanding) {
-    postureCardBg = 'ring-1 ring-indigo-300/80';
+    postureCardBg = isLongSittingAlert ? 'ring-1 ring-amber-400/80' : 'ring-1 ring-indigo-300/80';
     postureBadgeStyle = 'bg-indigo-100 text-indigo-800 border-indigo-300 font-bold';
     postureIcon = <Activity className="w-5 h-5 text-indigo-600" />;
     displayedPostureLabel = 'Tư thế ĐỨNG (Làm việc)';
@@ -220,7 +230,7 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
     postureCardBg = 'ring-1 ring-sky-300/80';
     postureBadgeStyle = 'bg-sky-100 text-sky-800 border-sky-300 font-bold';
     postureIcon = <Clock className="w-5 h-5 text-sky-600 animate-spin" />;
-    displayedPostureLabel = 'Đang xác nhận tư thế...';
+    displayedPostureLabel = isFaceAuthWaitingLabel ? 'Chờ xác thực khuôn mặt' : 'Đang xác nhận tư thế...';
   } else if (isAbsent) {
     postureCardBg = '';
     postureBadgeStyle = 'bg-slate-100 text-slate-700 border-slate-200';
@@ -229,7 +239,7 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
   } else {
     switch (postureStatus) {
       case 0:
-        postureCardBg = 'ring-1 ring-emerald-300/80';
+        postureCardBg = isLongSittingAlert ? 'ring-1 ring-amber-300/90' : 'ring-1 ring-emerald-300/80';
         postureBadgeStyle = 'bg-emerald-100 text-emerald-800 border-emerald-300';
         postureIcon = <CheckCircle2 className="w-5 h-5 text-emerald-600" />;
         displayedPostureLabel = 'Tư thế ĐÚNG';
@@ -250,9 +260,9 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
         break;
       case 4:
         postureCardBg = 'ring-1 ring-amber-300/80';
-        postureBadgeStyle = 'bg-amber-100 text-amber-800 border-amber-300 font-bold';
+        postureBadgeStyle = 'bg-slate-100 text-slate-700 border-slate-300 font-bold';
         postureIcon = <Clock className="w-5 h-5 text-amber-600" />;
-        displayedPostureLabel = 'NGỒI QUÁ LÂU';
+        displayedPostureLabel = 'Không xác định (dữ liệu cũ)';
         break;
       default:
         postureCardBg = '';
@@ -338,9 +348,21 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
           </div>
 
           <div className="mt-1.5 sm:mt-2">
-            <div className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] sm:text-xs font-bold border shadow-2xs whitespace-nowrap ${postureBadgeStyle}`}>
-              <span className={`w-1.5 h-1.5 rounded-full bg-current ${!isAbsent && !isCameraError ? 'animate-ping' : ''}`}></span>
-              <span className="whitespace-nowrap">{displayedPostureLabel}</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] sm:text-xs font-bold border shadow-2xs whitespace-nowrap ${postureBadgeStyle}`}>
+                <span className={`w-1.5 h-1.5 rounded-full bg-current ${!isAbsent && !isCameraError ? 'animate-ping' : ''}`}></span>
+                <span className="whitespace-nowrap">{displayedPostureLabel}</span>
+              </div>
+              {isLongSittingAlert && (
+                <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] sm:text-[11px] font-bold border shadow-2xs whitespace-nowrap ${
+                  isStanding
+                    ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+                    : 'bg-amber-100 text-amber-800 border-amber-300'
+                }`}>
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span>{isStanding ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu'}</span>
+                </div>
+              )}
             </div>
             {isCameraError ? (
               <p className="text-[10px] sm:text-[11px] text-rose-700 font-medium mt-1 leading-snug line-clamp-1">
@@ -353,15 +375,19 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
             ) : isVerifying ? (
               <p className="text-[10px] sm:text-[11px] text-sky-700 font-medium mt-1 leading-snug flex items-center gap-1 line-clamp-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-ping"></span>
-                <span>YOLO11n-Pose đang đo</span>
+                <span>{isFaceAuthWaitingLabel ? 'Đợi nhận diện SFace' : 'YOLO11n-Pose đang đo'}</span>
               </p>
             ) : isStanding ? (
-              <p className="text-[10px] sm:text-[11px] text-indigo-700 font-medium mt-1 leading-snug line-clamp-1">
-                Đang đứng làm việc
+              <p className={`text-[10px] sm:text-[11px] font-medium mt-1 leading-snug line-clamp-1 ${isLongSittingAlert ? 'text-amber-700 font-semibold' : 'text-indigo-700'}`}>
+                {isLongSittingAlert ? 'Đang đứng giải lao — chờ đủ reset' : 'Đang đứng làm việc'}
               </p>
             ) : telemetry.postureWarning ? (
               <p className="text-[10px] sm:text-[11px] text-rose-600 font-medium mt-1 leading-snug line-clamp-1">
                 {telemetry.postureWarning}
+              </p>
+            ) : isLongSittingAlert ? (
+              <p className="text-[10px] sm:text-[11px] text-amber-700 font-semibold mt-1 leading-snug line-clamp-1">
+                Ngồi quá lâu — khuyên đứng dậy vận động
               </p>
             ) : (
               <p className="text-[10px] sm:text-[11px] text-emerald-700 font-medium mt-1 leading-snug line-clamp-1">

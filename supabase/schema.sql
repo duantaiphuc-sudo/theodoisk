@@ -20,11 +20,13 @@ CREATE TABLE IF NOT EXISTS public.telemetry_logs (
     user_name TEXT,
     bpm INT DEFAULT 0,
     spo2 NUMERIC(4, 1) DEFAULT 0,
-    posture_status INT DEFAULT -1,    -- 0: Ngồi đúng, 1: Sai, 2: Vắng, 3: Sai lâu, 4: Ngồi lâu, 5: Đứng
+    posture_status INT DEFAULT -1,    -- 0: Ngồi đúng, 1: Sai, 2: Vắng, 3: Sai lâu, 4: Legacy (chỉ đọc dữ liệu cũ), 5: Đứng
     posture_label TEXT DEFAULT 'Chưa có dữ liệu',
     in_zone BOOLEAN DEFAULT true,
     tracking_active BOOLEAN DEFAULT true,
     has_alert BOOLEAN DEFAULT false,
+    long_sitting_alert BOOLEAN DEFAULT false,
+    continuous_sitting_seconds INT,
     alert_type TEXT,
     device TEXT DEFAULT 'pi4_node'
 );
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS public.telemetry_logs (
 CREATE INDEX IF NOT EXISTS idx_telemetry_created_at ON public.telemetry_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_telemetry_user_id ON public.telemetry_logs (user_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_user_email ON public.telemetry_logs (user_email);
+CREATE INDEX IF NOT EXISTS idx_telemetry_long_sitting_alert ON public.telemetry_logs (long_sitting_alert);
 
 -- 3. TẠO BẢNG TỔNG HỢP ĐIỂM NĂNG SUẤT HÀNG NGÀY (DAILY OHPS SUMMARY)
 CREATE TABLE IF NOT EXISTS public.daily_ohps_summary (

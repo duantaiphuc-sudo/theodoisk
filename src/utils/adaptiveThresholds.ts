@@ -190,6 +190,7 @@ export function calculateAdaptiveThresholds(
       longSittingSec: calculatedLongSittingSec,
       standingTargetSec: 300,
       standingResetSec: 300,
+      standReminderRepeatSec: 300,
       soundEnabled: true,
       voiceAlertEnabled: true,
       outOfZoneAlertEnabled: false,

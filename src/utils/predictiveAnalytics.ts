@@ -153,6 +153,12 @@ function isAbsentLog(log: TelemetryLog): boolean {
   return label.includes('vắng') || label.includes('rời ghế') || label.includes('ngoài vùng') || label.includes('lỗi');
 }
 
+function isLegacyUnknownLog(log: TelemetryLog): boolean {
+  if (log.postureStatus === 4) return true;
+  const label = (log.postureLabel || '').toLowerCase();
+  return label.includes('dữ liệu cũ');
+}
+
 function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
@@ -334,7 +340,7 @@ export function buildPredictiveAnalytics(params: {
   );
 
   const sampleCount = sortedLogs.length;
-  const activeSittingLogs = sortedLogs.filter(l => !isStandingLog(l) && !isAbsentLog(l));
+  const activeSittingLogs = sortedLogs.filter(l => !isStandingLog(l) && !isAbsentLog(l) && !isLegacyUnknownLog(l));
   const goodLogs = activeSittingLogs.filter(isGoodPostureLog);
   const badLogs = activeSittingLogs.filter(isBadPostureLog);
   const standingLogs = sortedLogs.filter(isStandingLog);
@@ -466,7 +472,7 @@ export function buildPredictiveAnalytics(params: {
       hourlyBuckets[h] = { good: 0, total: 0, bpmSum: 0, bpmCnt: 0, spo2Sum: 0, spo2Cnt: 0 };
     }
     const bucket = hourlyBuckets[h];
-    if (!isAbsentLog(log)) {
+    if (!isAbsentLog(log) && !isLegacyUnknownLog(log)) {
       bucket.total++;
       if (isGoodPostureLog(log) || isStandingLog(log)) {
         bucket.good++;

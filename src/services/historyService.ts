@@ -174,13 +174,20 @@ export function appendTelemetryToHistory(telemetry: HealthTelemetry): void {
     postureLabel: telemetry.postureLabel,
     angleNeck: telemetry.angleNeck,
     postureWarning: telemetry.postureWarning,
+    longSittingAlert: Boolean(telemetry.longSittingAlert),
+    continuousSittingSeconds: telemetry.continuousSittingSeconds,
     inZone: telemetry.inZone,
     note: telemetry.source || 'Cảm biến Raspberry Pi 4',
   };
 
   if (records.length > 0) {
     const diff = Math.abs(new Date(records[0].timestamp).getTime() - now.getTime());
-    if (diff < 5000 && records[0].bpm === telemetry.bpm && records[0].spo2 === telemetry.spo2) {
+    if (
+      diff < 5000 &&
+      records[0].bpm === telemetry.bpm &&
+      records[0].spo2 === telemetry.spo2 &&
+      Boolean(records[0].longSittingAlert) === Boolean(telemetry.longSittingAlert)
+    ) {
       return;
     }
   }
@@ -208,6 +215,8 @@ export function syncHistoricalLogs(logs: TelemetryLog[]): void {
           postureStatus: log.postureStatus,
           postureLabel: log.postureLabel,
           postureWarning: log.alertType,
+          longSittingAlert: Boolean(log.longSittingAlert || log.postureStatus === 4),
+          continuousSittingSeconds: log.continuousSittingSeconds,
           inZone: log.trackingActive,
           note: 'Đồng bộ từ Supabase PostgreSQL',
         });
@@ -353,7 +362,8 @@ export function queryHistoricalData(queryText: string, currentTelemetry?: Health
 
   const goodCount = targetRecords.filter(r => r.postureStatus === 0).length;
   const badCount = targetRecords.filter(r => r.postureStatus === 1 || r.postureStatus === 3).length;
-  const goodPercent = targetRecords.length > 0 ? Math.round((goodCount / targetRecords.length) * 100) : 0;
+  const evaluableSittingCount = goodCount + badCount;
+  const goodPercent = evaluableSittingCount > 0 ? Math.round((goodCount / evaluableSittingCount) * 100) : 0;
 
   let summary = `🔍 **Dữ liệu truy xuất sức khỏe (${timeframeLabel}):**\n\n`;
 
@@ -427,14 +437,41 @@ export function normalizeHistoryLog(id: string, raw: any): TelemetryLog {
   const dateTimeFormatted = `${dateFormatted} ${timeFormatted}`;
 
   const postureLabels: Record<number, string> = {
-    [-1]: 'Chưa có dữ liệu',
-    0: 'Tư thế ĐÚNG',
-    1: 'Tư thế SAI (Cúi gù)',
-    2: 'Ngoài vùng camera',
-    3: 'SAI TƯ THẾ LÂU',
-    4: 'NGỒI QUÁ LÂU',
-    5: 'Tư thế ĐỨNG',
+    [-1]: 'Chưa xác định',
+    0: 'Ngồi đúng',
+    1: 'Ngồi sai',
+    2: 'Vắng',
+    3: 'Sai tư thế lâu',
+    4: 'Không xác định (dữ liệu cũ)',
+    5: 'Đứng',
   };
+
+  const rawAlertType = typeof (raw.alert_type ?? raw.alertType) === 'string'
+    ? String(raw.alert_type ?? raw.alertType).trim()
+    : '';
+  const alertLower = rawAlertType.toLowerCase();
+  const rawLongSitting = raw.long_sitting_alert ?? raw.longSittingAlert;
+  const longSittingAlert =
+    rawLongSitting !== undefined && rawLongSitting !== null
+      ? Boolean(rawLongSitting)
+      : Boolean(
+          postureStatus === 4 ||
+          alertLower.includes('ngồi quá lâu') ||
+          alertLower.includes('chu kỳ nghỉ')
+        );
+  const rawContinuous = raw.continuous_sitting_seconds ?? raw.continuousSittingSeconds;
+  const continuousSittingSeconds =
+    typeof rawContinuous === 'number' && !isNaN(rawContinuous)
+      ? Math.max(0, Math.round(rawContinuous))
+      : undefined;
+
+  const derivedAlerts: string[] = [];
+  if (postureStatus === 3) derivedAlerts.push('Sai tư thế lâu');
+  else if (postureStatus === 1) derivedAlerts.push('Cột sống đang bị gù hoặc cúi cổ');
+  if (longSittingAlert) {
+    derivedAlerts.push(postureStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu');
+  }
+  const resolvedAlertType = rawAlertType || (derivedAlerts.length > 0 ? derivedAlerts.join(' • ') : undefined);
 
   return {
     id,
@@ -445,10 +482,15 @@ export function normalizeHistoryLog(id: string, raw: any): TelemetryLog {
     bpm: Math.round(bpm),
     spo2: Number(spo2.toFixed(1)),
     postureStatus,
-    postureLabel: raw.posture_label || raw.postureLabel || postureLabels[postureStatus] || 'Tư thế ĐÚNG',
+    postureLabel: postureStatus === 4
+      ? (raw.posture_label || raw.postureLabel || postureLabels[4])
+      : (raw.posture_label || raw.postureLabel || postureLabels[postureStatus] || 'Ngồi đúng'),
     trackingActive: raw.tracking_active !== undefined ? Boolean(raw.tracking_active) : (raw.trackingActive !== undefined ? Boolean(raw.trackingActive) : true),
-    hasAlert: Boolean(raw.hasAlert || raw.has_alert || postureStatus === 1 || postureStatus === 3),
-    alertType: raw.alert_type || raw.alertType || (postureStatus === 1 ? 'Cột sống đang bị gù hoặc cúi cổ' : undefined),
+    inZone: raw.in_zone !== undefined ? Boolean(raw.in_zone) : (raw.inZone !== undefined ? Boolean(raw.inZone) : true),
+    hasAlert: Boolean(raw.hasAlert || raw.has_alert || longSittingAlert || postureStatus === 1 || postureStatus === 3 || postureStatus === 4),
+    longSittingAlert,
+    continuousSittingSeconds,
+    alertType: resolvedAlertType,
     userId: raw.userId || raw.user_id,
     userEmail: raw.userEmail || raw.user_email,
     userName: raw.userName || raw.user_name,

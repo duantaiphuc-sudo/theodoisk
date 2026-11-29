@@ -385,6 +385,7 @@ export default function App() {
       longSittingSec: 3600,
       standingTargetSec: 300,
       standingResetSec: 300,
+      standReminderRepeatSec: 300,
       soundEnabled: true,
       voiceAlertEnabled: true,
       outOfZoneAlertEnabled: false,
@@ -417,49 +418,58 @@ export default function App() {
     continuousStandingSeconds: 0,
   });
 
-  // Tự động nâng cấp trạng thái hiển thị sang "SAI TƯ THẾ LÂU" (status 3) hoặc "NGỒI QUÁ LÂU" (status 4)
-  // khi bộ đếm thời gian thực tế đạt ngưỡng cài đặt của người dùng
-  const isProlongedBadPosture = 
-    telemetry.trackingActive && 
-    (telemetry.postureStatus === 1 || telemetry.postureStatus === 3) && 
+  // Tự động nâng cấp trạng thái sai tư thế kéo dài (status 3) khi bộ đếm vượt ngưỡng
+  // TÁCH BIỆT hoàn toàn trạng thái tư thế (0/1/2/3/5) khỏi cờ cảnh báo ngồi quá lâu (longSittingAlert)
+  const isProlongedBadPosture =
+    telemetry.trackingActive &&
+    (telemetry.postureStatus === 1 || telemetry.postureStatus === 3) &&
     timeStats.badPostureSeconds >= thresholds.incorrectPostureSec;
 
-  const isProlongedSitting = 
-    telemetry.trackingActive && 
-    telemetry.postureStatus !== 2 && 
-    telemetry.postureStatus !== -1 && 
-    telemetry.postureStatus !== 5 &&
-    timeStats.continuousSittingSeconds >= thresholds.longSittingSec;
+  const [simLongSittingAlert, setSimLongSittingAlert] = useState<boolean>(false);
 
   const effectiveTelemetry: HealthTelemetry = useMemo(() => {
-    if (isProlongedBadPosture) {
-      const thresholdText = thresholds.incorrectPostureSec ? ` (≥${thresholds.incorrectPostureSec}s)` : '';
-      return {
-        ...telemetry,
-        postureStatus: 3,
-        postureLabel: `SAI TƯ THẾ LÂU${thresholdText}`,
-        postureWarning: `Sai tư thế kéo dài ${timeStats.badPostureSeconds}s (vượt ngưỡng ${thresholds.incorrectPostureSec}s)`,
-        hasAlert: true,
-      };
-    }
-    if (isProlongedSitting && (telemetry.postureStatus === 0 || telemetry.postureStatus === 4)) {
-      return {
-        ...telemetry,
-        postureStatus: 4,
-        postureLabel: 'NGỒI LÀM VIỆC QUÁ LÂU',
-        postureWarning: `Đã ngồi liên tục ${Math.floor(timeStats.continuousSittingSeconds / 60)} phút`,
-        hasAlert: true,
-      };
-    }
-    return telemetry;
+    const isStanding = telemetry.postureStatus === 5;
+    const isAbsentOrUnverified = telemetry.postureStatus === 2 || telemetry.postureStatus === -1;
+    const longSittingAlert = isSimulating
+      ? !isAbsentOrUnverified && (Boolean(telemetry.longSittingAlert) || simLongSittingAlert || (!isStanding && telemetry.trackingActive && timeStats.continuousSittingSeconds >= thresholds.longSittingSec))
+      : !isAbsentOrUnverified && (Boolean(telemetry.longSittingAlert) || telemetry.postureStatus === 4);
+
+    const baseStatus = isProlongedBadPosture ? 3 : telemetry.postureStatus;
+    const baseLabel = isProlongedBadPosture
+      ? `SAI TƯ THẾ LÂU${thresholds.incorrectPostureSec ? ` (≥${thresholds.incorrectPostureSec}s)` : ''}`
+      : telemetry.postureStatus === 4
+      ? 'Không xác định (dữ liệu cũ)'
+      : telemetry.postureLabel;
+
+    const baseWarning = isProlongedBadPosture
+      ? `Sai tư thế kéo dài ${timeStats.badPostureSeconds}s (vượt ngưỡng ${thresholds.incorrectPostureSec}s)`
+      : telemetry.postureWarning;
+
+    const repeatSec = Math.max(0, Number(thresholds.standReminderRepeatSec ?? 300));
+
+    return {
+      ...telemetry,
+      postureStatus: baseStatus,
+      postureLabel: baseLabel,
+      postureWarning: baseWarning,
+      longSittingAlert,
+      continuousSittingSeconds: telemetry.continuousSittingSeconds ?? timeStats.continuousSittingSeconds,
+      nextStandReminderAt: repeatSec > 0 ? (telemetry.nextStandReminderAt ?? timeStats.nextStandReminderAt ?? null) : null,
+      nextStandReminderInSec: repeatSec > 0 ? (telemetry.nextStandReminderInSec ?? timeStats.nextStandReminderInSec ?? null) : null,
+      hasAlert: Boolean(telemetry.hasAlert || isProlongedBadPosture || longSittingAlert),
+    };
   }, [
-    telemetry, 
-    isProlongedBadPosture, 
-    isProlongedSitting, 
-    thresholds.incorrectPostureSec, 
-    thresholds.longSittingSec, 
-    timeStats.badPostureSeconds, 
-    timeStats.continuousSittingSeconds
+    telemetry,
+    isSimulating,
+    simLongSittingAlert,
+    isProlongedBadPosture,
+    thresholds.incorrectPostureSec,
+    thresholds.longSittingSec,
+    thresholds.standReminderRepeatSec,
+    timeStats.badPostureSeconds,
+    timeStats.continuousSittingSeconds,
+    timeStats.nextStandReminderAt,
+    timeStats.nextStandReminderInSec,
   ]);
 
   // Main vertical sidebar navigation tab: 'overview' | 'zone' | 'logs' | 'tasks'
@@ -684,6 +694,8 @@ export default function App() {
   const lastFirebaseHistorySaveRef = useRef<number>(0);
   const lastSavedMetricsRef = useRef<{ bpm: number; spo2: number }>({ bpm: 0, spo2: 0 });
   const lastPostureStatusRef = useRef<number>(-1);
+  const lastLongSittingAlertRef = useRef<boolean | null>(null);
+  const simLongSittingAlertRef = useRef<boolean>(false);
   const lastUserPresenceWriteAtRef = useRef<number>(0);
   const lastUserPresenceSignatureRef = useRef<string>('');
   const lastUserPresenceVitalsRef = useRef<{ bpm: number; spo2: number }>({ bpm: 0, spo2: 0 });
@@ -793,12 +805,9 @@ export default function App() {
             notificationManager.sendNotification({title:'⚠️ Sai tư thế kéo dài',body:'Vui lòng điều chỉnh tư thế ngồi.',tag:'pi-bad-posture'});
           }
         }
+        // Khi kết nối Pi 4 thật: Pi chịu trách nhiệm phát âm thanh nhắc đứng lặp lại; Web chỉ gửi thông báo trình duyệt nhẹ nếu được bật
         if (prev.sitting < currentThresholds.longSittingSec &&
             counters.continuousSittingSeconds >= currentThresholds.longSittingSec) {
-          if (currentThresholds.soundEnabled || currentThresholds.voiceAlertEnabled) playErgonomicVoiceAlert('long_sitting', {
-            playChime: currentThresholds.soundEnabled,
-            playVoice: currentThresholds.voiceAlertEnabled,
-          });
           if (currentThresholds.browserNotificationEnabled) {
             notificationManager.sendNotification({title:'⏰ Đã ngồi quá lâu',body:'Hãy đứng lên và vận động để giảm áp lực cột sống.',tag:'pi-long-sitting'});
           }
@@ -848,17 +857,30 @@ export default function App() {
     }
     lastProcessedPacketTimestampRef.current = data.timestamp || '';
 
-    // Check if this is a Camera Error packet (-1 with error label or tracking inactive on non-cleared data)
-    const isCameraError = 
-      Boolean(data.postureLabel && (
-        data.postureLabel.toLowerCase().includes('lỗi') || 
-        data.postureLabel.toLowerCase().includes('error') || 
-        data.postureLabel.toLowerCase().includes('mất camera') ||
-        data.postureLabel.toLowerCase().includes('ngắt kết nối') ||
-        data.postureLabel.toLowerCase().includes('cam')
-      )) || (data.postureStatus === -1 && !data.trackingActive && data.postureLabel !== 'Chưa có dữ liệu' && !data.source?.includes('Đã xóa'));
+    // Check if this is a Camera Error packet (-1 with explicit error label; never treat face-auth wait or out-of-zone camera as error)
+    const rawLabelLower = String(data.postureLabel || '').toLowerCase();
+    const isFaceAuthWaitLabel =
+      rawLabelLower.includes('xác thực') ||
+      rawLabelLower.includes('xac thuc') ||
+      rawLabelLower.includes('verified') ||
+      rawLabelLower.includes('đang xác nhận') ||
+      rawLabelLower.includes('chờ');
 
-    const isVerifying = !isCameraError && data.postureStatus === -1 && (data.postureLabel?.toLowerCase().includes('xác nhận') || data.trackingActive);
+    const isCameraError =
+      Boolean(
+        data.postureLabel &&
+          (rawLabelLower.includes('lỗi') ||
+            rawLabelLower.includes('error') ||
+            rawLabelLower.includes('mất camera') ||
+            rawLabelLower.includes('ngắt kết nối'))
+      ) ||
+      (data.postureStatus === -1 &&
+        !data.trackingActive &&
+        !isFaceAuthWaitLabel &&
+        data.postureLabel !== 'Chưa có dữ liệu' &&
+        !data.source?.includes('Đã xóa'));
+
+    const isVerifying = !isCameraError && data.postureStatus === -1 && (isFaceAuthWaitLabel || data.trackingActive);
 
     // Only consider packet truly empty if explicitly cleared by user or blank database initialization
     const isExplicitlyCleared = 
@@ -882,55 +904,61 @@ export default function App() {
     // Lưu vào kho nhật ký lịch sử
     appendTelemetryToHistory(data);
 
-    // Evaluate for immediate alerts
+    // Evaluate for immediate alerts (decoupled posture alerts + independent longSittingAlert)
     const currentThresholds = thresholdsRef.current;
-    let hasAlert = false;
-    let alertType = '';
-
-    // Phân loại trạng thái có điều kiện: Trạng thái VẮNG MẶT (status === 2) hoặc ĐỨNG (status === 5) KHÔNG PHẢI là nguy cơ cần cảnh báo dồn dập
-    const isAbsent = !isCameraError && (data.postureStatus === 2 || data.trackingActive === false);
-    const isStanding = !isCameraError && !isAbsent && (data.postureStatus === 5 || data.postureLabel?.toLowerCase().includes('đứng'));
+    const isAbsent = !isCameraError && (data.postureStatus === 2 || (data.postureStatus !== -1 && data.trackingActive === false));
+    const isStanding = !isCameraError && !isAbsent && (data.postureStatus === 5 || rawLabelLower.includes('đứng'));
     const isBadPosture = !isCameraError && !isAbsent && !isStanding && (data.postureStatus === 1 || data.postureStatus === 3);
     const isCorrectPosture = !isCameraError && !isAbsent && !isStanding && data.postureStatus === 0;
     const isOutOfZone = !isCameraError && !isAbsent && !isStanding && data.inZone === false;
     const isAbnormalHR = data.bpm > 0 && (data.bpm < currentThresholds.hrMin || data.bpm > currentThresholds.hrMax);
     const isAbnormalSpO2 = data.spo2 > 0 && data.spo2 < currentThresholds.spo2Min;
 
+    const effectiveLongSittingAlert =
+      !isCameraError &&
+      !isAbsent &&
+      data.postureStatus !== -1 &&
+      (Boolean(data.longSittingAlert) ||
+        data.postureStatus === 4 ||
+        (isSimulatingRef.current && simLongSittingAlertRef.current));
+
     const isFaceMismatch = !isFaceSessionVerified && (
       Boolean(data.faceVerified === false && (data.bpm > 0 || data.inZone || data.postureStatus >= 0)) ||
       Boolean(data.postureLabel && (
-        data.postureLabel.toLowerCase().includes('người lạ') ||
-        data.postureLabel.toLowerCase().includes('không khớp') ||
-        data.postureLabel.toLowerCase().includes('reverify') ||
-        data.postureLabel.toLowerCase().includes('sai khuôn mặt')
+        rawLabelLower.includes('người lạ') ||
+        rawLabelLower.includes('không khớp') ||
+        rawLabelLower.includes('reverify') ||
+        rawLabelLower.includes('sai khuôn mặt')
       ))
     );
 
+    const alertParts: string[] = [];
     if (isAbnormalHR) {
-      hasAlert = true;
-      alertType = data.bpm < currentThresholds.hrMin ? 'Nhịp tim chậm' : 'Nhịp tim nhanh';
-    } else if (isAbnormalSpO2) {
-      hasAlert = true;
-      alertType = 'Thiếu oxy SpO₂';
-    } else if (isFaceMismatch) {
-      hasAlert = true;
-      alertType = 'Khuôn mặt không khớp';
+      alertParts.push(data.bpm < currentThresholds.hrMin ? 'Nhịp tim chậm' : 'Nhịp tim nhanh');
+    }
+    if (isAbnormalSpO2) {
+      alertParts.push('Thiếu oxy SpO₂');
+    }
+    if (isFaceMismatch) {
+      alertParts.push('Khuôn mặt không khớp');
       setUnauthorizedFaceAlert({
         active: true,
         message: 'Khuôn mặt trước camera Pi 4 không khớp với tài khoản được gán (hoặc phát hiện người lạ).',
         time: new Date().toLocaleTimeString('vi-VN')
       });
-    } else if (data.postureStatus === 3) {
-      // Chỉ khi sai tư thế kéo dài liên tục (>2 phút) mới ghi nhận là một cảnh báo sức khỏe
-      hasAlert = true;
-      alertType = 'Sai tư thế lâu (>2 phút)';
-    } else if (isOutOfZone && currentThresholds.outOfZoneAlertEnabled) {
-      hasAlert = true;
-      alertType = 'Ngoài vùng quan sát';
-    } else {
-      hasAlert = false;
-      alertType = '';
     }
+    if (data.postureStatus === 3) {
+      alertParts.push('Sai tư thế lâu (>2 phút)');
+    }
+    if (effectiveLongSittingAlert) {
+      alertParts.push(isStanding ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu');
+    }
+    if (isOutOfZone && currentThresholds.outOfZoneAlertEnabled) {
+      alertParts.push('Ngoài vùng quan sát');
+    }
+
+    const hasAlert = alertParts.length > 0;
+    const alertType = alertParts.join(' • ');
 
     if ((isFaceSessionVerified || data.faceVerified === true) && !isFaceMismatch) {
       setUnauthorizedFaceAlert(null);
@@ -1110,6 +1138,8 @@ export default function App() {
     const dateTimeFormatted = `${dateFormatted} ${timeFormatted}`;
 
     const activeUser = currentUserRef.current;
+    const continuousSittingSeconds =
+      data.continuousSittingSeconds ?? timeStatsRef.current.continuousSittingSeconds ?? 0;
     const newEntry: TelemetryLog = {
       id: `rec-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
       timestamp: validPacketDate.toISOString(),
@@ -1119,19 +1149,33 @@ export default function App() {
       bpm: data.bpm,
       spo2: data.spo2,
       postureStatus: data.postureStatus,
-      postureLabel: data.postureLabel,
+      postureLabel: data.postureStatus === 4 ? 'Không xác định (dữ liệu cũ)' : data.postureLabel,
       trackingActive: data.trackingActive,
       hasAlert,
+      longSittingAlert: effectiveLongSittingAlert,
+      continuousSittingSeconds,
+      nextStandReminderAt: data.nextStandReminderAt ?? null,
+      nextStandReminderInSec: data.nextStandReminderInSec ?? null,
       alertType,
+      inZone: data.inZone,
       userId: activeUser?.id,
       userEmail: activeUser?.email,
       userName: activeUser?.fullName || activeUser?.username,
       device: activeUser?.device || ''
     };
 
+    // === BỎ QUA GHI NHẬT KÝ KHI ĐANG CHỜ XÁC THỰC KHUÔN MẶT ===
+    const pStatus = Number(data.postureStatus ?? -1);
+    const pLabel = String(data.postureLabel || '').toLowerCase();
+    const isWaitingFaceAuth =
+      pStatus === -1 ||
+      pLabel.includes('chờ xác thực') ||
+      pLabel.includes('chưa verified') ||
+      pLabel.includes('phân công cho tài khoản khác');
+
     // Ghi nhận chuyển đổi trạng thái: Vắng mặt (Rời ghế) hoặc Quay lại bàn làm việc
     const isCurrentlyAbsent = isAbsent || data.postureStatus === 2 || !data.inZone;
-    if (wasAbsentRef.current !== null && wasAbsentRef.current !== isCurrentlyAbsent) {
+    if (!isWaitingFaceAuth && wasAbsentRef.current !== null && wasAbsentRef.current !== isCurrentlyAbsent) {
       const isReturningToDesk = wasAbsentRef.current === true && isCurrentlyAbsent === false;
       const isLeavingDesk = wasAbsentRef.current === false && isCurrentlyAbsent === true;
       const presenceText = isCurrentlyAbsent ? 'Vắng mặt (Rời ghế làm việc)' : 'Quay lại bàn làm việc';
@@ -1149,6 +1193,7 @@ export default function App() {
         postureLabel: presenceText,
         trackingActive: !isCurrentlyAbsent,
         hasAlert: false,
+        longSittingAlert: false,
         userId: activeUser?.id,
         userEmail: activeUser?.email,
         userName: activeUser?.fullName || activeUser?.username,
@@ -1178,28 +1223,25 @@ export default function App() {
         });
       }
     }
-    wasAbsentRef.current = isCurrentlyAbsent;
-
-    // === BỎ QUA GHI NHẬT KÝ KHI ĐANG CHỜ XÁC THỰC KHUÔN MẶT ===
-    const pStatus = Number(data.postureStatus ?? -1);
-    const pLabel = String(data.postureLabel || '').toLowerCase();
-    const isWaitingFaceAuth = 
-      pStatus === -1 || 
-      pLabel.includes('chờ xác thực') || 
-      pLabel.includes('chưa verified') || 
-      pLabel.includes('phân công cho tài khoản khác');
+    if (!isWaitingFaceAuth) {
+      wasAbsentRef.current = isCurrentlyAbsent;
+    }
 
     // Chỉ ghi vào nhật ký lịch sử cục bộ khi ĐÃ XÁC THỰC thành công
     if (!isWaitingFaceAuth) {
       setHistory(prev => {
         const active = currentUserRef.current;
-        const userOnlyPrev = active 
+        const userOnlyPrev = active
           ? prev.filter(l => !l.userId || l.userId === active.id || (l.userEmail && l.userEmail.toLowerCase() === active.email.toLowerCase()))
           : prev;
 
         if (userOnlyPrev.length > 0) {
           const first = userOnlyPrev[0];
-          const sameMetrics = first.bpm === newEntry.bpm && first.spo2 === newEntry.spo2 && first.postureStatus === newEntry.postureStatus;
+          const sameMetrics =
+            first.bpm === newEntry.bpm &&
+            first.spo2 === newEntry.spo2 &&
+            first.postureStatus === newEntry.postureStatus &&
+            Boolean(first.longSittingAlert) === Boolean(newEntry.longSittingAlert);
           const timeDiff = Math.abs(new Date(newEntry.timestamp).getTime() - new Date(first.timestamp).getTime());
           if (sameMetrics && timeDiff < 2000) {
             return userOnlyPrev;
@@ -1213,9 +1255,6 @@ export default function App() {
     // (loại bỏ ghi trùng lặp trên mỗi packet telemetry để tiết kiệm quota Firestore)
 
     // === SUPABASE-FIRST STORAGE STRATEGY ===
-    // Lưu lịch sử telemetry vào Supabase PostgreSQL là nguồn chính.
-    // Firebase chỉ dùng để đồng bộ trạng thái presence (online/offline) có kiểm soát.
-    // KHÔNG ghi lịch sử đo đạc lên Firestore để tối ưu hóa hạn mức 50k read/write/ngày.
     const isSimulated = isSimulatingRef.current || data.source?.includes('Giả Lập') || data.source?.includes('Simulated');
     const isStale = Boolean(data.isStale);
 
@@ -1224,18 +1263,25 @@ export default function App() {
     const postureChanged = lastPostureStatusRef.current !== -1 && lastPostureStatusRef.current !== data.postureStatus;
     lastPostureStatusRef.current = data.postureStatus;
 
-    const metricsChanged = 
+    const longSittingChanged =
+      lastLongSittingAlertRef.current !== null &&
+      lastLongSittingAlertRef.current !== effectiveLongSittingAlert;
+    lastLongSittingAlertRef.current = effectiveLongSittingAlert;
+
+    const metricsChanged =
       Math.abs(data.bpm - lastSavedMetricsRef.current.bpm) >= 2 ||
       Math.abs(data.spo2 - lastSavedMetricsRef.current.spo2) >= 1;
 
     const hasValidMetrics = data.bpm > 0 || data.spo2 > 0 || (data.postureStatus !== undefined && data.postureStatus >= 0);
 
     // Ghi vào Supabase PostgreSQL:
-    // - Tự động đồng bộ liên tục: Khi có cảnh báo, tư thế đổi, nhịp tim/SpO2 biến thiên, hoặc mỗi 5 giây (chỉ khi đã xác thực khuôn mặt)
+    // - Khi đổi tư thế hoặc đổi cờ longSittingAlert (dù posture_status không đổi)
+    // - Khi có cảnh báo (giãn tối thiểu 3s để không ghi mỗi giây), sinh hiệu biến thiên hoặc định kỳ 5-6s
+    const stateTransitioned = postureChanged || longSittingChanged;
     const shouldSaveSupabase = activeUser && !isWaitingFaceAuth && hasValidMetrics && !isStale && (
-      hasAlert || 
-      postureChanged || 
-      metricsChanged || 
+      stateTransitioned ||
+      (hasAlert && timeSinceLastRemote >= 3000) ||
+      metricsChanged ||
       timeSinceLastRemote >= (isSimulated ? 6000 : 5000)
     );
 
@@ -1803,7 +1849,18 @@ export default function App() {
         const newContinuousStanding = isStanding ? (prev.continuousStandingSeconds || 0) + 1 : 0;
 
         const targetStandingSec = currentThresh.standingTargetSec || 300;
+        const resetStandingSec = currentThresh.standingResetSec ?? targetStandingSec;
         const targetStandingMin = Math.max(1, Math.round(targetStandingSec / 60));
+
+        if (isSeated && newContinuous >= currentThresh.longSittingSec && currentThresh.longSittingSec > 0) {
+          if (!simLongSittingAlertRef.current) {
+            simLongSittingAlertRef.current = true;
+            setSimLongSittingAlert(true);
+          }
+        } else if (isStanding && newContinuousStanding >= resetStandingSec && simLongSittingAlertRef.current) {
+          simLongSittingAlertRef.current = false;
+          setSimLongSittingAlert(false);
+        }
 
         // 1. Trigger chime & voice alert if crossing bad posture limit
         if (newBad === currentThresh.incorrectPostureSec && (currentThresh.soundEnabled || currentThresh.voiceAlertEnabled)) {
@@ -1811,9 +1868,9 @@ export default function App() {
             playChime: currentThresh.soundEnabled,
             playVoice: currentThresh.voiceAlertEnabled,
           });
-        } 
-        // 2. Trigger sit-to-stand prompt when continuous sitting reaches threshold
-        else if (newContinuous === currentThresh.longSittingSec && (currentThresh.soundEnabled || currentThresh.voiceAlertEnabled)) {
+        }
+        // 2. Trigger sit-to-stand prompt ONLY in Simulation mode when continuous sitting reaches threshold
+        else if (isSimulatingRef.current && newContinuous === currentThresh.longSittingSec && (currentThresh.soundEnabled || currentThresh.voiceAlertEnabled)) {
           playErgonomicVoiceAlert('long_sitting', {
             playChime: currentThresh.soundEnabled,
             playVoice: currentThresh.voiceAlertEnabled,
@@ -1909,17 +1966,29 @@ export default function App() {
     if (!currentUser?.id || !firebaseConfig.autoConnect || checkIsQuotaExceeded()) return;
 
     const isTelemetryStale = Boolean(telemetry.isStale);
+    const presenceLabelLower = String(telemetry.postureLabel || '').toLowerCase();
+    const isPresenceFaceWait =
+      presenceLabelLower.includes('xác thực') ||
+      presenceLabelLower.includes('xac thuc') ||
+      presenceLabelLower.includes('verified') ||
+      presenceLabelLower.includes('đang xác nhận') ||
+      presenceLabelLower.includes('chờ');
+
     const isCameraError =
-      Boolean(telemetry.postureLabel && (
-        telemetry.postureLabel.toLowerCase().includes('lỗi') ||
-        telemetry.postureLabel.toLowerCase().includes('error') ||
-        telemetry.postureLabel.toLowerCase().includes('mất camera') ||
-        telemetry.postureLabel.toLowerCase().includes('ngắt kết nối') ||
-        telemetry.postureLabel.toLowerCase().includes('cam')
-      )) || (telemetry.postureStatus === -1 && !telemetry.trackingActive && telemetry.postureLabel !== 'Chưa có dữ liệu');
+      Boolean(
+        telemetry.postureLabel &&
+          (presenceLabelLower.includes('lỗi') ||
+            presenceLabelLower.includes('error') ||
+            presenceLabelLower.includes('mất camera') ||
+            presenceLabelLower.includes('ngắt kết nối'))
+      ) ||
+      (telemetry.postureStatus === -1 &&
+        !telemetry.trackingActive &&
+        !isPresenceFaceWait &&
+        telemetry.postureLabel !== 'Chưa có dữ liệu');
 
     const isVerifying = !isCameraError && telemetry.postureStatus === -1 &&
-      Boolean(telemetry.postureLabel?.toLowerCase().includes('xác nhận') || telemetry.trackingActive);
+      Boolean(isPresenceFaceWait || telemetry.trackingActive);
 
     const hasLiveSignal = !isTelemetryStale && Boolean(
       telemetry && (
@@ -1973,7 +2042,8 @@ export default function App() {
     const effectiveBpm = (!hasLiveSignal || isAbsent || isTelemetryStale) ? 0 : Math.round(telemetry.bpm || 0);
     const effectiveSpo2 = (!hasLiveSignal || isAbsent || isTelemetryStale) ? 0 : Number((telemetry.spo2 || 0).toFixed(1));
     const hasVitalAlert = effectiveBpm > 0 && (effectiveBpm < thresholds.hrMin || effectiveBpm > thresholds.hrMax);
-    const hasAlert = hasLiveSignal && !isAbsent && (isBad || hasVitalAlert);
+    const hasLongSitting = hasLiveSignal && !isAbsent && !isVerifying && Boolean(effectiveTelemetry.longSittingAlert);
+    const hasAlert = hasLiveSignal && !isAbsent && (isBad || hasVitalAlert || hasLongSitting);
 
     const stateSignature = [
       currentUser.id,
@@ -1984,6 +2054,7 @@ export default function App() {
       isTelemetryStale ? 'stale' : 'fresh',
       isSimulating ? 'sim' : 'live',
       hasAlert ? 'alert' : 'ok',
+      hasLongSitting ? 'ls1' : 'ls0',
       effectiveBpm > 0 ? 'hr1' : 'hr0',
       effectiveSpo2 > 0 ? 'sp1' : 'sp0',
     ].join('|');
@@ -2005,6 +2076,14 @@ export default function App() {
     lastUserPresenceVitalsRef.current = { bpm: effectiveBpm, spo2: effectiveSpo2 };
     lastUserPresenceWriteAtRef.current = now;
 
+    const alertReasons: string[] = [];
+    if (hasLiveSignal && !isAbsent && isBad) {
+      alertReasons.push(telemetry.postureWarning || 'Cột sống đang bị gù hoặc cúi cổ');
+    }
+    if (hasLongSitting) {
+      alertReasons.push(isStanding ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu');
+    }
+
     updateUserRealtimePresence(firebaseConfig, currentUser.id, {
       isOnline: true,
       lastActive: new Date().toISOString(),
@@ -2019,6 +2098,10 @@ export default function App() {
       inZone: isTelemetryStale ? false : telemetry.inZone,
       tracking_active: isTelemetryStale ? false : telemetry.trackingActive,
       trackingActive: isTelemetryStale ? false : telemetry.trackingActive,
+      long_sitting_alert: isTelemetryStale ? false : hasLongSitting,
+      longSittingAlert: isTelemetryStale ? false : hasLongSitting,
+      continuous_sitting_seconds: isTelemetryStale ? 0 : (effectiveTelemetry.continuousSittingSeconds ?? 0),
+      continuousSittingSeconds: isTelemetryStale ? 0 : (effectiveTelemetry.continuousSittingSeconds ?? 0),
       posture_warning: hasLiveSignal && !isAbsent ? (telemetry.postureWarning || '') : '',
       postureWarning: hasLiveSignal && !isAbsent ? (telemetry.postureWarning || '') : '',
       angle_neck: isTelemetryStale ? 0 : (telemetry.angleNeck || 0),
@@ -2029,7 +2112,7 @@ export default function App() {
       bpm: effectiveBpm,
       spo2: effectiveSpo2,
       hasAlert,
-      alertReason: hasLiveSignal && !isAbsent && isBad ? (telemetry.postureWarning || 'Cột sống đang bị gù hoặc cúi cổ') : '',
+      alertReason: alertReasons.join(' • '),
       device: currentUser.device || '',
       timestamp: new Date().toISOString()
     }).catch(() => {});
@@ -2046,12 +2129,16 @@ export default function App() {
     telemetry.bpm,
     telemetry.spo2,
     telemetry.isStale,
+    effectiveTelemetry.longSittingAlert,
+    effectiveTelemetry.continuousSittingSeconds,
     thresholds.hrMin,
     thresholds.hrMax,
     isSimulating,
   ]);
 
   const handleResetTimers = () => {
+    simLongSittingAlertRef.current = false;
+    setSimLongSittingAlert(false);
     setTimeStats({
       sittingSeconds: 0,
       standingSeconds: 0,
@@ -3047,6 +3134,10 @@ export default function App() {
                   thresholds={thresholds}
                   onResetTimers={handleResetTimers}
                   hasData={hasReceivedData}
+                  longSittingAlert={Boolean(effectiveTelemetry.longSittingAlert)}
+                  postureStatus={effectiveTelemetry.postureStatus}
+                  nextStandReminderAt={effectiveTelemetry.nextStandReminderAt}
+                  nextStandReminderInSec={effectiveTelemetry.nextStandReminderInSec}
                 />
               </div>
 

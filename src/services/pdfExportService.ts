@@ -61,7 +61,13 @@ export function exportHealthReportToPDF(data: PDFExportData): void {
     }
     correctCount = logs.filter(l => l.postureStatus === 0).length;
     standingCount = logs.filter(l => l.postureStatus === 5).length;
-    alertCount = logs.filter(l => l.postureStatus === 1 || l.postureStatus === 3 || l.postureStatus === 4).length;
+    alertCount = logs.filter(l =>
+      Boolean(l.longSittingAlert) ||
+      Boolean(l.hasAlert) ||
+      l.postureStatus === 1 ||
+      l.postureStatus === 3 ||
+      l.postureStatus === 4
+    ).length;
   } else {
     avgBpm = 0;
     avgSpo2 = 0;
@@ -71,7 +77,10 @@ export function exportHealthReportToPDF(data: PDFExportData): void {
   }
 
   const activePostureCount = correctCount + standingCount;
-  const postureRate = logs.length > 0 ? Math.round((activePostureCount / logs.length) * 100) : 100;
+  const evaluablePostureLogs = logs.filter(l => l.postureStatus !== 4 && l.postureStatus !== 2 && l.postureStatus !== -1);
+  const postureRate = evaluablePostureLogs.length > 0
+    ? Math.min(100, Math.round((activePostureCount / evaluablePostureLogs.length) * 100))
+    : 100;
   const targetUser = data.currentUser;
   const accountName = targetUser?.fullName || targetUser?.username || 'Nhan vien theo doi';
   const accountEmail = targetUser?.email || 'user@healthiot.local';
@@ -228,13 +237,13 @@ export function exportHealthReportToPDF(data: PDFExportData): void {
   currentY += 4;
   doc.setFillColor(241, 245, 249);
   doc.rect(15, currentY, 180, 7, 'F');
-  doc.setFontSize(8);
+  doc.setFontSize(7.5);
   doc.setTextColor(51, 65, 85);
-  doc.text('THOI GIAN', 18, currentY + 4.5);
-  doc.text('NHIP TIM', 55, currentY + 4.5);
-  doc.text('SPO2 (%)', 85, currentY + 4.5);
-  doc.text('TU THE GHI NHAN', 115, currentY + 4.5);
-  doc.text('CANH BAO / TRANG THAI', 155, currentY + 4.5);
+  doc.text('THOI GIAN', 17, currentY + 4.5);
+  doc.text('BPM / SPO2', 49, currentY + 4.5);
+  doc.text('TU THE GHI NHAN', 74, currentY + 4.5);
+  doc.text('NGOI QUA LAU', 117, currentY + 4.5);
+  doc.text('CANH BAO TONG HOP', 151, currentY + 4.5);
 
   currentY += 10;
 
@@ -249,20 +258,53 @@ export function exportHealthReportToPDF(data: PDFExportData): void {
   } else {
     displayLogs.forEach(log => {
       const timeStrDisplay = log.dateTimeFormatted || `${log.dateFormatted || ''} ${log.timeFormatted || ''}`;
-      const bpmDisplay = log.bpm > 0 ? `${log.bpm} bpm` : '--';
+      const bpmDisplay = log.bpm > 0 ? `${log.bpm}` : '--';
       const spo2Display = log.spo2 > 0 ? `${log.spo2}%` : '--';
-      const postureDisplay = cleanAsciiText(log.postureLabel || 'Chua co');
-      const warningDisplay = log.postureStatus === 1 ? 'Sai tu the' : (log.postureStatus === 3 ? 'Sai lau (>30s)' : (log.postureStatus === 4 ? 'Ngoi lau (>60p)' : 'Binh thuong'));
+      const vitalDisplay = `${bpmDisplay} / ${spo2Display}`;
+
+      const postureDisplay = (() => {
+        if (log.postureStatus === 4) return 'Khong xac dinh (cu)';
+        if (log.postureStatus === 0) return 'Ngoi dung';
+        if (log.postureStatus === 1) return 'Ngoi sai';
+        if (log.postureStatus === 3) return 'Sai tu the lau';
+        if (log.postureStatus === 5) return 'Dung';
+        if (log.postureStatus === 2) return 'Vang';
+        return cleanAsciiText(log.postureLabel || 'Chua xac dinh');
+      })();
+
+      const isLongSitting = Boolean(log.longSittingAlert || log.postureStatus === 4 || (log.alertType || '').toLowerCase().includes('ngồi quá lâu') || (log.alertType || '').toLowerCase().includes('chu kỳ nghỉ'));
+      const longSittingCol = isLongSitting
+        ? (log.postureStatus === 5 ? 'Dang chu ky nghi' : 'Ngoi qua lau')
+        : 'Khong';
+
+      const alertParts: string[] = [];
+      if (log.postureStatus === 3) alertParts.push('Sai tu the lau');
+      else if (log.postureStatus === 1) alertParts.push('Sai tu the');
+      if (isLongSitting) {
+        alertParts.push(log.postureStatus === 5 ? 'Dang trong chu ky nghi' : 'Ngoi qua lau');
+      }
+      if (log.alertType) {
+        const cleanAlert = cleanAsciiText(log.alertType);
+        if (
+          cleanAlert &&
+          !cleanAlert.toLowerCase().includes('binh thuong') &&
+          !cleanAlert.toLowerCase().includes('tu the dung') &&
+          !alertParts.some(p => cleanAlert.toLowerCase().includes(p.toLowerCase()))
+        ) {
+          alertParts.push(cleanAlert);
+        }
+      }
+      const warningDisplay = alertParts.length > 0 ? alertParts.join(' + ') : 'Binh thuong';
 
       doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.5);
+      doc.setFontSize(7);
       doc.setTextColor(51, 65, 85);
 
-      doc.text(cleanAsciiText(timeStrDisplay).substring(0, 18), 18, currentY);
-      doc.text(bpmDisplay, 55, currentY);
-      doc.text(spo2Display, 85, currentY);
-      doc.text(postureDisplay.substring(0, 22), 115, currentY);
-      doc.text(cleanAsciiText(warningDisplay), 155, currentY);
+      doc.text(cleanAsciiText(timeStrDisplay).substring(0, 17), 17, currentY);
+      doc.text(vitalDisplay, 49, currentY);
+      doc.text(postureDisplay.substring(0, 22), 74, currentY);
+      doc.text(longSittingCol, 117, currentY);
+      doc.text(cleanAsciiText(warningDisplay).substring(0, 26), 151, currentY);
 
       doc.setDrawColor(241, 245, 249);
       doc.line(15, currentY + 2, 195, currentY + 2);

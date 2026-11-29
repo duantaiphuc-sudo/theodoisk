@@ -129,7 +129,7 @@ export const WeeklyPostureChart: React.FC<WeeklyPostureChartProps> = ({
           badPostureMins += 3;
         }
 
-        if (log.hasAlert || log.postureStatus === 1 || log.postureStatus === 3) {
+        if (log.hasAlert || log.longSittingAlert || log.postureStatus === 1 || log.postureStatus === 3 || log.postureStatus === 4) {
           alertCount++;
         }
 
@@ -146,11 +146,11 @@ export const WeeklyPostureChart: React.FC<WeeklyPostureChartProps> = ({
       // If viewing current week and this day is TODAY, merge live session timers
       if (weekOffset === 0 && ymd === todayYMD && currentTimeStats) {
         const liveSitting = Math.round((currentTimeStats.sittingSeconds || 0) / 60);
-        const liveMoving = Math.round((currentTimeStats.movingSeconds || 0) / 60);
+        const liveStanding = Math.round((currentTimeStats.standingSeconds || 0) / 60);
         const liveBad = Math.round((currentTimeStats.badPostureSeconds || 0) / 60);
 
         sittingMins = Math.max(sittingMins, liveSitting);
-        standingMins = Math.max(standingMins, liveMoving);
+        standingMins = Math.max(standingMins, liveStanding);
         badPostureMins = Math.max(badPostureMins, liveBad);
       }
 

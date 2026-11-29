@@ -3,7 +3,7 @@ export type PostureType = 'correct' | 'incorrect' | 'long_incorrect' | 'long_sit
 export interface HealthTelemetry {
   bpm: number;
   spo2: number;
-  postureStatus: number; // -1: Lỗi/Xác nhận, 0: Đúng, 1: Sai, 2: Vắng, 3: Sai lâu, 4: Ngồi lâu, 5: Đứng
+  postureStatus: number; // -1: Lỗi/Xác nhận, 0: Đúng, 1: Sai, 2: Vắng, 3: Sai lâu, 4: Legacy (chỉ đọc dữ liệu cũ), 5: Đứng
   postureLabel: string;
   trackingActive: boolean;
   inZone: boolean;
@@ -13,6 +13,10 @@ export interface HealthTelemetry {
   angleNeck?: number;
   postureWarning?: string;
   hasAlert?: boolean;
+  longSittingAlert?: boolean;
+  continuousSittingSeconds?: number;
+  nextStandReminderAt?: string | number | null;
+  nextStandReminderInSec?: number | null;
   isSimulating?: boolean;
   isStale?: boolean;
   packetAgeSeconds?: number;
@@ -83,6 +87,8 @@ export interface EmployeeNodeStatus {
   postureText?: string;
   isOnline?: boolean;
   hasAlert?: boolean;
+  longSittingAlert?: boolean;
+  continuousSittingSeconds?: number;
   alertType?: string;
   lastActive?: string;
   currentPresence?: string;
@@ -104,6 +110,8 @@ export interface HistoricalRecord {
   postureLabel: string;
   angleNeck?: number;
   postureWarning?: string;
+  longSittingAlert?: boolean;
+  continuousSittingSeconds?: number;
   note?: string;
   inZone: boolean;
 }
@@ -115,6 +123,8 @@ export interface TimeCalculations {
   badPostureSeconds: number; // Thời gian sai tư thế hiện tại
   continuousSittingSeconds: number; // Thời gian ngồi liên tục
   continuousStandingSeconds: number; // Thời gian đứng liên tục trong chu kỳ Sit-Stand
+  nextStandReminderAt?: string | number | null;
+  nextStandReminderInSec?: number | null;
 }
 
 export interface ZoneConfig {
@@ -134,6 +144,7 @@ export interface AlertThresholds {
   longSittingSec: number;
   standingTargetSec: number; // Mục tiêu đứng (giây)
   standingResetSec?: number; // Đứng liên tục đủ thời gian này mới reset chu kỳ ngồi
+  standReminderRepeatSec?: number; // Chu kỳ nhắc đứng lại sau khi đã ngồi quá lâu (giây, mặc định 300, 0 = tắt nhắc lặp lại)
   soundEnabled: boolean;
   voiceAlertEnabled: boolean; // Phát âm thanh giọng nói tiếng Việt nhắc nhở
   outOfZoneAlertEnabled: boolean; // Nhắc nhở bằng giọng nói khi rời ngoài vùng quan sát
@@ -152,6 +163,10 @@ export interface TelemetryLog {
   postureLabel: string;
   trackingActive: boolean;
   hasAlert: boolean;
+  longSittingAlert?: boolean;
+  continuousSittingSeconds?: number;
+  nextStandReminderAt?: string | number | null;
+  nextStandReminderInSec?: number | null;
   alertType?: string;
   userId?: string;
   userEmail?: string;
@@ -203,6 +218,8 @@ export interface UserTelemetryLive {
   isSimulating: boolean;
   source: string;
   hasAlert: boolean;
+  longSittingAlert?: boolean;
+  continuousSittingSeconds?: number;
   alertType?: string;
   angleNeck?: number;
   postureWarning?: string;

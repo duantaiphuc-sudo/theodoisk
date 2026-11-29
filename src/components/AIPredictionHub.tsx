@@ -248,13 +248,15 @@ export const AIPredictionHub: React.FC<AIPredictionHubProps> = ({
         const total = logs.length;
         const goodCount = logs.filter(l => l.postureStatus === 0).length;
         const badCount = logs.filter(l => l.postureStatus === 1 || l.postureStatus === 3).length;
-        const alertCount = logs.filter(l => Boolean(l.hasAlert)).length;
+        const evaluableSitting = goodCount + badCount;
+        const alertCount = logs.filter(l => Boolean(l.hasAlert || l.longSittingAlert || l.postureStatus === 4)).length;
         const validBpm = logs.filter(l => Number(l.bpm) > 0);
         const avgBpm = validBpm.length > 0
           ? Math.round(validBpm.reduce((s, l) => s + Number(l.bpm), 0) / validBpm.length)
           : (member.bpm || 0);
-        const goodRatio = total > 0 ? Math.round((goodCount / total) * 100) : 100;
-        const riskScore = total > 0 ? Math.min(99, Math.round((badCount / total) * 70 + Math.min(30, alertCount * 4))) : 0;
+        const goodRatio = evaluableSitting > 0 ? Math.round((goodCount / evaluableSitting) * 100) : 100;
+        const badShare = evaluableSitting > 0 ? badCount / evaluableSitting : 0;
+        const riskScore = total > 0 ? Math.min(99, Math.round(badShare * 70 + Math.min(30, alertCount * 4))) : 0;
         const riskLevel: 'Cao' | 'Trung bình' | 'Thấp' =
           riskScore >= 55 ? 'Cao' : riskScore >= 25 ? 'Trung bình' : 'Thấp';
 

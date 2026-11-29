@@ -276,7 +276,7 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
     try {
       let q = activeSupabase
         .from('telemetry_logs')
-        .select('id, user_id, user_name, user_email, bpm, spo2, posture_status, posture_label, has_alert, created_at')
+        .select('*')
         .order('created_at', { ascending: false });
 
       if (!isAdmin) {
@@ -304,7 +304,7 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
           if (mentionedUser) {
             const { data: specificData } = await activeSupabase
               .from('telemetry_logs')
-              .select('id, user_id, user_name, user_email, bpm, spo2, posture_status, posture_label, has_alert, created_at')
+              .select('*')
               .eq('user_id', mentionedUser.id)
               .order('created_at', { ascending: false })
               .limit(80);
@@ -322,15 +322,17 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
         supabaseLogs.push(...data);
         const validBpm = data.filter((r: any) => Number(r.bpm) > 0);
         const validSpo2 = data.filter((r: any) => Number(r.spo2) > 0);
-        const goodCount = data.filter((r: any) => r.posture_status === 0 || String(r.posture_label).toLowerCase().includes('đúng')).length;
-        const alertCount = data.filter((r: any) => Boolean(r.has_alert)).length;
+        const goodCount = data.filter((r: any) => r.posture_status === 0).length;
+        const badCount = data.filter((r: any) => r.posture_status === 1 || r.posture_status === 3).length;
+        const evaluableSitting = goodCount + badCount;
+        const alertCount = data.filter((r: any) => Boolean(r.has_alert || r.long_sitting_alert || r.posture_status === 4)).length;
         const avgBpm = validBpm.length > 0 ? Math.round(validBpm.reduce((acc: number, r: any) => acc + Number(r.bpm), 0) / validBpm.length) : 0;
         const avgSpo2 = validSpo2.length > 0 ? Math.round(validSpo2.reduce((acc: number, r: any) => acc + Number(r.spo2), 0) / validSpo2.length) : 0;
 
         supabaseStatsSummary = `
 - Nguồn cơ sở dữ liệu: Supabase PostgreSQL (Bảng: telemetry_logs)
 - Số bản ghi truy xuất: ${data.length} bản ghi
-- Thống kê lịch sử Supabase: Tỷ lệ tư thế chuẩn: ${Math.round((goodCount / data.length) * 100)}% | Nhịp tim TB: ${avgBpm} BPM | SpO2 TB: ${avgSpo2}% | Tổng số cảnh báo nguy cơ: ${alertCount} lần
+- Thống kê lịch sử Supabase: Tỷ lệ tư thế chuẩn: ${evaluableSitting > 0 ? Math.round((goodCount / evaluableSitting) * 100) : 100}% | Nhịp tim TB: ${avgBpm} BPM | SpO2 TB: ${avgSpo2}% | Tổng số cảnh báo nguy cơ: ${alertCount} lần
 `;
       }
     } catch (e) {
@@ -350,6 +352,7 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
     if (!seen.has(key)) {
       seen.add(key);
       const d = new Date(row.created_at);
+      const isLongSit = Boolean(row.long_sitting_alert || row.posture_status === 4 || String(row.alert_type || '').toLowerCase().includes('ngồi quá lâu'));
       combinedLogs.push({
         id: row.id,
         userName: row.user_name || row.user_id || 'Thành viên',
@@ -358,11 +361,12 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
         timeStr: d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
         dateStr: d.toLocaleDateString('vi-VN'),
         timestamp: row.created_at,
-        posture: row.posture_label || (row.posture_status === 0 ? 'Tư thế ĐÚNG' : 'Tư thế SAI (Cúi gù)'),
+        posture: row.posture_status === 4 ? (row.posture_label || 'Không xác định (dữ liệu cũ)') : (row.posture_label || (row.posture_status === 0 ? 'Ngồi đúng' : 'Ngồi sai')),
         postureStatus: row.posture_status,
         bpm: row.bpm || 0,
         spo2: row.spo2 || 0,
-        hasAlert: row.has_alert,
+        hasAlert: Boolean(row.has_alert || isLongSit),
+        longSittingAlert: isLongSit,
       });
     }
   });
@@ -374,6 +378,7 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
     const key = h.id ? String(h.id) : `${h.userId || callerUid}_${h.timestamp}`;
     if (!seen.has(key)) {
       seen.add(key);
+      const isLongSit = Boolean(h.longSittingAlert || h.postureStatus === 4);
       combinedLogs.push({
         id: h.id,
         userName: h.userName || userName,
@@ -382,11 +387,12 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
         timeStr: h.timeFormatted || new Date(h.timestamp).toLocaleTimeString('vi-VN'),
         dateStr: h.dateFormatted || new Date(h.timestamp).toLocaleDateString('vi-VN'),
         timestamp: h.timestamp,
-        posture: h.postureLabel,
+        posture: h.postureStatus === 4 ? (h.postureLabel || 'Không xác định (dữ liệu cũ)') : h.postureLabel,
         postureStatus: h.postureStatus,
         bpm: h.bpm || 0,
         spo2: h.spo2 || 0,
-        hasAlert: h.hasAlert,
+        hasAlert: Boolean(h.hasAlert || isLongSit),
+        longSittingAlert: isLongSit,
       });
     }
   });
@@ -440,7 +446,8 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
   }).join('\n');
 
   const historySnippet = combinedLogs.slice(0, 40).map((h, i) => {
-    return `[#${i + 1}] UID: ${h.userId} (${h.userName}) | Lúc: ${h.timeStr} ngày ${h.dateStr} | Tư thế: ${h.posture} (Mã: ${h.postureStatus}) | Nhịp tim: ${h.bpm} BPM | SpO2: ${h.spo2}% | Cảnh báo: ${h.hasAlert ? 'CÓ (Nguy cơ)' : 'Bình thường'}`;
+    const sitAlertNote = h.longSittingAlert ? (h.postureStatus === 5 ? ' | Chu kỳ nghỉ đứng' : ' | Ngồi quá lâu') : '';
+    return `[#${i + 1}] UID: ${h.userId} (${h.userName}) | Lúc: ${h.timeStr} ngày ${h.dateStr} | Tư thế: ${h.posture} (Mã: ${h.postureStatus}) | Nhịp tim: ${h.bpm} BPM | SpO2: ${h.spo2}% | Cảnh báo: ${h.hasAlert ? `CÓ${sitAlertNote}` : 'Bình thường'}`;
   }).join('\n');
 
   const liveState = telemetry ? `
@@ -448,6 +455,7 @@ app.post(['/api/chat', '/chat'], async (req: Request, res: Response) => {
   + Nhịp tim: ${telemetry.bpm} BPM
   + Nồng độ SpO2: ${telemetry.spo2}%
   + Tư thế hiện tại: ${telemetry.postureLabel} (Mã: ${telemetry.postureStatus})
+  + Cảnh báo ngồi quá lâu: ${telemetry.longSittingAlert ? (telemetry.postureStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'CÓ - Ngồi quá lâu') : 'Không'}
   + Góc nghiêng cổ: ${telemetry.angleNeck ?? 'chưa có'}°
   + Vùng quan sát camera: ${telemetry.inZone ? 'Trong vùng' : 'Ngoài vùng'}
   + Cảnh báo: ${telemetry.postureWarning || (telemetry.hasAlert ? 'Đang có cảnh báo tư thế' : 'Không có')}
@@ -891,11 +899,12 @@ function generateErgonomicAnalysisServer(params: {
     const goodCount = matchingLogs.filter(l => l.postureStatus === 0).length;
     const badCount = matchingLogs.filter(l => l.postureStatus === 1 || l.postureStatus === 3).length;
     const standingCount = matchingLogs.filter(l => l.postureStatus === 5).length;
+    const evaluableSitting = goodCount + badCount;
     const validBpmLogs = matchingLogs.filter(l => Number(l.bpm) > 0);
     const avgBpm = validBpmLogs.length > 0 
       ? Math.round(validBpmLogs.reduce((acc, l) => acc + Number(l.bpm), 0) / validBpmLogs.length) 
       : 0;
-    const goodRatio = totalMatched > 0 ? Math.round((goodCount / totalMatched) * 100) : 100;
+    const goodRatio = evaluableSitting > 0 ? Math.round((goodCount / evaluableSitting) * 100) : 100;
 
     // Xây dựng danh sách nhiều kết quả chi tiết
     const detailedList = matchingLogs.slice(0, 5).map((log, idx) => {
@@ -1379,6 +1388,8 @@ function generateErgonomicAnalysisServer(params: {
           longIncorrectSec: { type: Type.INTEGER, description: 'Số giây sai tư thế quá lâu báo động' },
           longSittingSec: { type: Type.INTEGER, description: 'Số giây ngồi lâu cần nhắc đứng dậy' },
           standingTargetSec: { type: Type.INTEGER, description: 'Mục tiêu đứng (giây)' },
+          standingResetSec: { type: Type.INTEGER, description: 'Thời gian đứng liên tục để reset ngồi lâu (giây)' },
+          standReminderRepeatSec: { type: Type.INTEGER, description: 'Chu kỳ nhắc đứng lại (giây, 0 = tắt nhắc lặp lại)' },
           biometricReminderSec: { type: Type.INTEGER, description: 'Chu kỳ nhắc đo sinh trắc học (giây)' },
           reason: { type: Type.STRING, description: 'Lý do ngắn gọn đề xuất thay đổi ngưỡng' },
         },
@@ -1479,7 +1490,7 @@ function generateErgonomicAnalysisServer(params: {
         return { error: error.message, recordsFound: 0 };
       }
       const list = rows || [];
-      const sitting = list.filter((r: any) => r.posture_status !== 2 && r.posture_status !== 5);
+      const sitting = list.filter((r: any) => r.posture_status === 0 || r.posture_status === 1 || r.posture_status === 3);
       const good = sitting.filter((r: any) => r.posture_status === 0);
       const validVitals = list.filter((r: any) => Number(r.bpm) > 0);
       const avgBpm = validVitals.length > 0
@@ -1561,12 +1572,16 @@ function generateErgonomicAnalysisServer(params: {
         'longIncorrectSec',
         'longSittingSec',
         'standingTargetSec',
+        'standingResetSec',
+        'standReminderRepeatSec',
         'biometricReminderSec',
       ];
+      const zeroAllowedKeys = new Set(['standReminderRepeatSec', 'biometricReminderSec']);
       const patch: Record<string, number> = {};
       for (const k of allowedKeys) {
-        const val = Number(args?.[k]);
-        if (!Number.isNaN(val) && val > 0) {
+        if (args?.[k] === undefined || args?.[k] === null) continue;
+        const val = Number(args[k]);
+        if (!Number.isNaN(val) && (zeroAllowedKeys.has(k) ? val >= 0 : val > 0)) {
           patch[k] = Math.round(val);
         }
       }
@@ -1791,6 +1806,8 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
     tracking_active,
     has_alert,
     alert_type,
+    long_sitting_alert,
+    continuous_sitting_seconds,
     device,
     created_at
   } = req.body;
@@ -1812,6 +1829,18 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
   if (isNaN(numPosture) || !Number.isInteger(numPosture) || numPosture < -1 || numPosture > 5) {
     return res.status(400).json({ error: 'Giá trị posture_status không hợp lệ (cho phép số nguyên từ -1 đến 5)' });
   }
+  if (long_sitting_alert !== undefined && typeof long_sitting_alert !== 'boolean') {
+    return res.status(400).json({ error: 'Giá trị long_sitting_alert phải là boolean' });
+  }
+
+  let parsedContinuousSec: number | null = null;
+  if (continuous_sitting_seconds !== undefined && continuous_sitting_seconds !== null && continuous_sitting_seconds !== '') {
+    const numCont = Number(continuous_sitting_seconds);
+    if (isNaN(numCont) || numCont < 0 || numCont > 86400) {
+      return res.status(400).json({ error: 'Giá trị continuous_sitting_seconds không hợp lệ (0 - 86400)' });
+    }
+    parsedContinuousSec = Math.round(numCont);
+  }
 
   // Cột bpm trong schema PostgreSQL là INT; ép kiểu số nguyên để tránh lỗi invalid input syntax for type integer
   const numBpm = Math.round(rawBpm);
@@ -1826,7 +1855,7 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
   }
 
   try {
-    const row = {
+    const row: Record<string, any> = {
       created_at: created_at || new Date().toISOString(),
       user_id: targetUserId,
       user_email: user_email || authUser.email || '',
@@ -1839,10 +1868,25 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
       tracking_active: Boolean(tracking_active ?? true),
       has_alert: Boolean(has_alert),
       alert_type: typeof alert_type === 'string' && alert_type.trim() ? alert_type.trim().slice(0, 120) : null,
+      long_sitting_alert: Boolean(long_sitting_alert),
       device: typeof device === 'string' ? device.slice(0, 50) : 'pi4_node'
     };
 
-    const { data, error } = await activeSupabase.from('telemetry_logs').insert([row]).select('id').single();
+    if (parsedContinuousSec !== null) {
+      row.continuous_sitting_seconds = parsedContinuousSec;
+    }
+
+    let { data, error } = await activeSupabase.from('telemetry_logs').insert([row]).select('id').single();
+    if (error) {
+      const errMsg = String(error.message || '').toLowerCase();
+      if (errMsg.includes('column') || errMsg.includes('does not exist') || errMsg.includes('schema cache')) {
+        const { long_sitting_alert: _lsa, continuous_sitting_seconds: _css, ...legacyRow } = row;
+        const fallbackRes = await activeSupabase.from('telemetry_logs').insert([legacyRow]).select('id').single();
+        data = fallbackRes.data;
+        error = fallbackRes.error;
+      }
+    }
+
     if (error) {
       console.warn('Cảnh báo ghi log Supabase:', error.message);
       return res.status(500).json({ success: false, error: error.message });
@@ -1935,10 +1979,14 @@ app.get(['/api/telemetry/history', '/telemetry/history'], async (req: Request, r
     let standingCount = 0;
     let incorrectCount = 0;
 
+    let longSittingCount = 0;
+
     records.forEach((r: any) => {
       const bpm = Number(r.bpm) || 0;
       const spo2 = Number(r.spo2) || 0;
       const st = Number(r.posture_status);
+      const alertStr = String(r.alert_type || '').toLowerCase();
+      const isLongSit = Boolean(r.long_sitting_alert || st === 4 || alertStr.includes('ngồi quá lâu') || alertStr.includes('chu kỳ nghỉ'));
 
       if (bpm > 0) {
         sumBpm += bpm;
@@ -1949,15 +1997,17 @@ app.get(['/api/telemetry/history', '/telemetry/history'], async (req: Request, r
         countSpo2++;
       }
       if (st === 0) goodPostureCount++;
-      if (st === 0 || st === 4) sittingCount++;
+      if (st === 0 || st === 1 || st === 3) sittingCount++;
       if (st === 5) standingCount++;
       if (st === 1 || st === 3) incorrectCount++;
+      if (isLongSit) longSittingCount++;
     });
 
     const total = records.length;
     const avgBpm = countBpm > 0 ? Math.round(sumBpm / countBpm) : 0;
     const avgSpo2 = countSpo2 > 0 ? Number((sumSpo2 / countSpo2).toFixed(1)) : 0;
-    const goodRatio = total > 0 ? Math.round((goodPostureCount / total) * 100) : 0;
+    const evaluableSitting = goodPostureCount + incorrectCount;
+    const goodRatio = evaluableSitting > 0 ? Math.round((goodPostureCount / evaluableSitting) * 100) : (standingCount > 0 ? 100 : 0);
 
     return res.json({
       data: records,
@@ -1969,6 +2019,7 @@ app.get(['/api/telemetry/history', '/telemetry/history'], async (req: Request, r
         sittingCount,
         standingCount,
         incorrectCount,
+        longSittingCount,
       }
     });
   } catch (err: any) {
@@ -2353,7 +2404,7 @@ app.post(['/api/ai-predict', '/ai-predict'], async (req: Request, res: Response)
       try {
         let logQuery = activeSupabase
           .from('telemetry_logs')
-          .select('id, user_id, user_name, bpm, spo2, posture_status, posture_label, has_alert, created_at')
+          .select('*')
           .order('created_at', { ascending: false })
           .limit(180);
 
@@ -2410,7 +2461,8 @@ app.post(['/api/ai-predict', '/ai-predict'], async (req: Request, res: Response)
       spo2: l.spo2,
       st: l.posture_status,
       lbl: l.posture_label,
-      alert: l.has_alert
+      alert: l.has_alert,
+      longSit: Boolean(l.long_sitting_alert || l.posture_status === 4)
     }));
 
     const compactClientSample = clientSlice.slice(0, 35).map((l: any) => ({
@@ -2419,7 +2471,8 @@ app.post(['/api/ai-predict', '/ai-predict'], async (req: Request, res: Response)
       spo2: l.spo2,
       st: l.postureStatus,
       lbl: l.postureLabel,
-      alert: l.hasAlert
+      alert: l.hasAlert,
+      longSit: Boolean(l.longSittingAlert || l.postureStatus === 4)
     }));
 
     const predictionPrompt = `Phân tích dữ liệu IoT công thái học & sinh trắc học cho: "${resolvedTargetName}".

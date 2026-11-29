@@ -17,18 +17,32 @@ export const TELEMETRY_STALE_THRESHOLD_SECONDS = 120;
 export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetry {
   const bpm = Number(raw.bpm || raw.heart_rate || raw.hr || 0);
   const spo2 = Number(raw.spo2 || raw.oxygen || raw.spO2 || 0);
-  
+
+  const rawLongSittingVal = raw.long_sitting_alert ?? raw.longSittingAlert;
+  let longSittingAlert =
+    typeof rawLongSittingVal === 'boolean'
+      ? rawLongSittingVal
+      : rawLongSittingVal === 'true' || rawLongSittingVal === 1 || rawLongSittingVal === '1';
+
   let postureStatus = 0;
-  const rawStatusVal = 
-    raw.posture_status ?? 
-    raw.postureStatus ?? 
-    raw.currentPosture ?? 
-    raw.current_posture ?? 
-    raw.posture ?? 
-    raw.status ?? 
-    raw.Status ?? 
-    raw.raw_pred ?? 
+  const rawStatusVal =
+    raw.posture_status ??
+    raw.postureStatus ??
+    raw.currentPosture ??
+    raw.current_posture ??
+    raw.posture ??
+    raw.status ??
+    raw.Status ??
+    raw.raw_pred ??
     raw.pred;
+
+  const hasExplicitNumericStatus =
+    rawStatusVal !== undefined &&
+    rawStatusVal !== null &&
+    rawStatusVal !== '' &&
+    !isNaN(Number(rawStatusVal)) &&
+    typeof rawStatusVal !== 'boolean';
+  const explicitNumericStatus = hasExplicitNumericStatus ? Number(rawStatusVal) : null;
 
   if (rawStatusVal === -1 || rawStatusVal === '-1') {
     postureStatus = -1;
@@ -39,8 +53,9 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
         postureStatus = -1;
       } else if (p.includes('sai lâu') || p.includes('long_incorrect')) {
         postureStatus = 3;
-      } else if (p.includes('ngồi lâu') || p.includes('long_sitting')) {
+      } else if (p === '4' || p.includes('ngồi lâu') || p.includes('ngoi lau') || p.includes('long_sitting')) {
         postureStatus = 4;
+        longSittingAlert = true;
       } else if (p.includes('sai') || p.includes('bad') || p.includes('incorrect') || p.includes('cui') || p.includes('gu') || p === '1') {
         postureStatus = 1;
       } else if (p.includes('vắng') || p.includes('vang') || p.includes('absent') || p.includes('away') || p === '2') {
@@ -58,17 +73,42 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
     }
   }
 
+  if (postureStatus === 4) {
+    longSittingAlert = true;
+  }
+
   const rawLabelStr = String(raw.posture_label || raw.postureLabel || raw.label || '').toLowerCase();
   const rawStatusName = String(raw.status || raw.Status || '').toUpperCase();
 
-  const isCameraError = 
-    rawStatusName === 'ERROR' || 
-    rawLabelStr.includes('lỗi') || 
-    rawLabelStr.includes('error') || 
-    rawLabelStr.includes('mất camera') ||
-    (rawStatusVal === -1 && raw.tracking_active === false && !rawLabelStr.includes('xác nhận') && rawLabelStr !== 'chưa có dữ liệu');
+  const isFaceAuthWaiting =
+    rawStatusName === 'WAIT_LOGIN' ||
+    rawLabelStr.includes('xác thực') ||
+    rawLabelStr.includes('xac thuc') ||
+    rawLabelStr.includes('chưa verified') ||
+    rawLabelStr.includes('chua verified') ||
+    rawLabelStr.includes('đang xác nhận') ||
+    rawLabelStr.includes('dang xac nhan') ||
+    rawLabelStr.includes('verifying') ||
+    rawLabelStr.includes('chờ') ||
+    rawLabelStr.includes('wait_login');
 
-  if (rawStatusVal === -1 || rawStatusVal === '-1' || rawLabelStr.includes('xác nhận') || rawLabelStr.includes('verifying') || isCameraError) {
+  const isExplicitCameraErrorText =
+    rawStatusName === 'ERROR' ||
+    rawLabelStr.includes('lỗi') ||
+    rawLabelStr.includes('loi ') ||
+    rawLabelStr.includes('error') ||
+    rawLabelStr.includes('mất camera') ||
+    rawLabelStr.includes('ngắt kết nối');
+
+  const isCameraError =
+    isExplicitCameraErrorText ||
+    (rawStatusVal === -1 &&
+      raw.tracking_active === false &&
+      !isFaceAuthWaiting &&
+      rawLabelStr !== '' &&
+      rawLabelStr !== 'chưa có dữ liệu');
+
+  if (rawStatusVal === -1 || rawStatusVal === '-1' || isFaceAuthWaiting || isCameraError) {
     postureStatus = -1;
   } else if (rawStatusName === 'STAND' || rawLabelStr.includes('đứng') || rawLabelStr.includes('dung /') || rawLabelStr.includes('stand')) {
     postureStatus = 5;
@@ -76,24 +116,35 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
     postureStatus = 2;
   } else if (rawLabelStr.includes('vắng') || rawLabelStr.includes('vang') || rawLabelStr.includes('absent')) {
     postureStatus = 2;
-  } else if (rawLabelStr.includes('ngồi lâu') || rawLabelStr.includes('ngoi lau') || rawLabelStr.includes('long_sitting') || rawStatusVal === 4 || rawStatusVal === '4') {
+  } else if (explicitNumericStatus === 4) {
+    // Legacy posture_status = 4 only; never coerce numeric 0/1/3/5 to 4
     postureStatus = 4;
-  } else if (rawLabelStr.includes('sai lâu') || rawLabelStr.includes('long_incorrect') || rawStatusVal === 3 || rawStatusVal === '3') {
+    longSittingAlert = true;
+  } else if (
+    !hasExplicitNumericStatus &&
+    (rawLabelStr.includes('ngồi lâu') || rawLabelStr.includes('ngoi lau') || rawLabelStr.includes('long_sitting'))
+  ) {
+    postureStatus = 4;
+    longSittingAlert = true;
+  } else if (explicitNumericStatus === 3 || (!hasExplicitNumericStatus && (rawLabelStr.includes('sai lâu') || rawLabelStr.includes('long_incorrect')))) {
     postureStatus = 3;
-  } else if (rawLabelStr.includes('sai') || rawLabelStr.includes('bad') || rawLabelStr.includes('incorrect') || rawLabelStr.includes('cui') || rawLabelStr.includes('gu') || rawStatusVal === 1 || rawStatusVal === '1') {
+  } else if (
+    explicitNumericStatus === 1 ||
+    (!hasExplicitNumericStatus &&
+      (rawLabelStr.includes('sai') || rawLabelStr.includes('bad') || rawLabelStr.includes('incorrect') || rawLabelStr.includes('cui') || rawLabelStr.includes('gu')))
+  ) {
     postureStatus = 1;
-  } else if (rawStatusVal !== undefined && rawStatusVal !== null) {
-    postureStatus = Number(rawStatusVal);
-    if (isNaN(postureStatus)) postureStatus = 0;
+  } else if (explicitNumericStatus !== null) {
+    postureStatus = explicitNumericStatus;
   }
 
   const postureLabels: Record<number, string> = {
-    [-1]: isCameraError ? 'Lỗi kết nối Camera' : 'Đang xác nhận tư thế',
+    [-1]: isCameraError ? 'Lỗi kết nối Camera' : isFaceAuthWaiting ? 'Chờ xác thực khuôn mặt' : 'Đang xác nhận tư thế',
     0: 'Tư thế ĐÚNG',
     1: 'Tư thế SAI (Cúi gù)',
     2: 'NGOÀI VÙNG CAMERA',
     3: 'SAI TƯ THẾ LÂU',
-    4: 'NGỒI LÀM VIỆC QUÁ LÂU',
+    4: 'Không xác định (dữ liệu cũ)',
     5: 'Tư thế ĐỨNG (Làm việc)',
   };
 
@@ -107,7 +158,7 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
       : postureStatus !== 2 && postureStatus !== -1
   );
 
-  const rawTracking = 
+  const rawTracking =
     raw.tracking_active !== undefined
       ? raw.tracking_active
       : raw.trackingActive;
@@ -153,18 +204,42 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
     }
   }
 
-  let resolvedLabel = 
-    raw.posture_label || 
-    raw.postureLabel || 
-    raw.currentPostureText || 
-    postureLabels[postureStatus] || 
-    (typeof raw.posture_status === 'string' ? raw.posture_status : 'Tư thế ĐÚNG');
+  let resolvedLabel =
+    postureStatus === 4
+      ? 'Không xác định (dữ liệu cũ)'
+      : raw.posture_label ||
+        raw.postureLabel ||
+        raw.currentPostureText ||
+        postureLabels[postureStatus] ||
+        (typeof raw.posture_status === 'string' ? raw.posture_status : 'Tư thế ĐÚNG');
 
   if (isCameraError) {
     if (!resolvedLabel || resolvedLabel.toLowerCase() === 'lỗi ai' || resolvedLabel.toLowerCase() === 'lỗi' || resolvedLabel.toLowerCase() === 'error') {
       resolvedLabel = 'Lỗi kết nối Camera';
     }
   }
+
+  const rawContinuousSitting = raw.continuous_sitting_seconds ?? raw.continuousSittingSeconds;
+  const continuousSittingSeconds =
+    rawContinuousSitting !== undefined && rawContinuousSitting !== null && !isNaN(Number(rawContinuousSitting))
+      ? Math.max(0, Math.floor(Number(rawContinuousSitting)))
+      : undefined;
+
+  const rawNextReminderAt = raw.next_stand_reminder_at ?? raw.nextStandReminderAt ?? null;
+  let nextStandReminderAt: string | number | null = null;
+  if (rawNextReminderAt !== undefined && rawNextReminderAt !== null) {
+    if (typeof rawNextReminderAt === 'object' && typeof rawNextReminderAt.toDate === 'function') {
+      nextStandReminderAt = rawNextReminderAt.toDate().toISOString();
+    } else if (typeof rawNextReminderAt === 'string' || typeof rawNextReminderAt === 'number') {
+      nextStandReminderAt = rawNextReminderAt;
+    }
+  }
+
+  const rawNextReminderInSec = raw.next_stand_reminder_in_sec ?? raw.nextStandReminderInSec ?? null;
+  const nextStandReminderInSec =
+    rawNextReminderInSec !== undefined && rawNextReminderInSec !== null && !isNaN(Number(rawNextReminderInSec))
+      ? Math.max(0, Math.floor(Number(rawNextReminderInSec)))
+      : null;
 
   return {
     bpm: Math.round(bpm),
@@ -178,7 +253,21 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
     confidence: raw.confidence ? Number(raw.confidence) : 95,
     angleNeck: raw.angle_neck !== undefined ? Number(raw.angle_neck) : undefined,
     postureWarning: raw.posture_warning || raw.postureWarning || (postureStatus === 1 ? 'Cột sống đang bị gù hoặc cúi cổ' : undefined),
-    hasAlert: Boolean(raw.hasAlert || raw.has_alert || raw.hr_alert || raw.spo2_alert || raw.bad_posture_alert || raw.long_sitting_alert || postureStatus === 1 || postureStatus === 3 || postureStatus === 4),
+    hasAlert: Boolean(
+      raw.hasAlert ||
+        raw.has_alert ||
+        raw.hr_alert ||
+        raw.spo2_alert ||
+        raw.bad_posture_alert ||
+        longSittingAlert ||
+        postureStatus === 1 ||
+        postureStatus === 3 ||
+        postureStatus === 4
+    ),
+    longSittingAlert,
+    continuousSittingSeconds,
+    nextStandReminderAt,
+    nextStandReminderInSec,
     isSimulating: Boolean(raw.isSimulating || raw.is_simulating),
     isStale,
     packetAgeSeconds,
@@ -259,6 +348,8 @@ export function subscribeToFirebaseTelemetry(
               postureLabel: 'Thiết bị đã được phân công cho tài khoản khác',
               trackingActive: false,
               inZone: false,
+              hasAlert: false,
+              longSittingAlert: false,
               timestamp: new Date().toISOString(),
               source: `Pi 4 - ${effectiveDoc}`,
               confidence: 0,
@@ -305,6 +396,8 @@ export function subscribeToFirebaseTelemetry(
                 postureLabel: 'Thiết bị đã được phân công cho tài khoản khác',
                 trackingActive: false,
                 inZone: false,
+                hasAlert: false,
+                longSittingAlert: false,
                 timestamp: new Date().toISOString(),
                 source: `Pi 4 - ${effectiveDoc}`,
                 confidence: 0,
@@ -337,6 +430,9 @@ export function subscribeToFirebaseTelemetry(
                 postureLabel: label,
                 trackingActive: false,
                 inZone: false,
+                hasAlert: false,
+                longSittingAlert: false,
+                faceVerified: false,
                 timestamp: new Date().toISOString(),
                 source: `Pi 4 - ${effectiveDoc}`,
                 confidence: 0,

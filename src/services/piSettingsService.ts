@@ -14,6 +14,7 @@ export const DEFAULT_PI_THRESHOLDS: AlertThresholds = {
   longSittingSec: 3600,
   standingTargetSec: 300,
   standingResetSec: 300,
+  standReminderRepeatSec: 300,
   soundEnabled: true,
   voiceAlertEnabled: true,
   browserNotificationEnabled: true,
@@ -30,6 +31,7 @@ const NUMERIC_KEYS: Array<keyof AlertThresholds> = [
   'longSittingSec',
   'standingTargetSec',
   'standingResetSec',
+  'standReminderRepeatSec',
 ];
 
 const BOOLEAN_KEYS: Array<keyof AlertThresholds> = [
@@ -52,7 +54,13 @@ export function sanitizeThresholds(input: Partial<AlertThresholds> | Record<stri
       clean[key] = fallback;
     } else {
       const num = Number(raw);
-      clean[key] = Number.isFinite(num) && num >= 0 ? num : fallback;
+      if (Number.isFinite(num) && num >= 0) {
+        clean[key] = key === 'standReminderRepeatSec' || key === 'longSittingSec' || key === 'standingTargetSec' || key === 'standingResetSec' || key === 'biometricReminderSec' || key === 'incorrectPostureSec' || key === 'longIncorrectSec'
+          ? Math.round(num)
+          : num;
+      } else {
+        clean[key] = fallback;
+      }
     }
   }
 
@@ -252,6 +260,7 @@ export function watchPiSettings(
 export interface PiTimeSnapshot {
   deviceId: string;
   dateKey: string;
+  longSittingAlert?: boolean;
   counters: TimeCalculations;
 }
 
@@ -280,9 +289,28 @@ export function watchPiTimeStats(
           }
           const d = snap.data();
           const clean = (v: unknown) => Math.max(0, Math.floor(Number(v) || 0));
+          const rawNextAt = d.nextStandReminderAt ?? d.next_stand_reminder_at ?? null;
+          let nextStandReminderAt: string | number | null = null;
+          if (rawNextAt !== undefined && rawNextAt !== null) {
+            if (typeof rawNextAt === 'object' && typeof rawNextAt.toDate === 'function') {
+              nextStandReminderAt = rawNextAt.toDate().toISOString();
+            } else if (typeof rawNextAt === 'string' || typeof rawNextAt === 'number') {
+              nextStandReminderAt = rawNextAt;
+            }
+          }
+          const rawNextIn = d.nextStandReminderInSec ?? d.next_stand_reminder_in_sec ?? null;
+          const nextStandReminderInSec =
+            rawNextIn !== undefined && rawNextIn !== null && !isNaN(Number(rawNextIn))
+              ? Math.max(0, Math.floor(Number(rawNextIn)))
+              : null;
+
           onData({
             deviceId: String(d.deviceId || ''),
             dateKey: String(d.dateKey || ''),
+            longSittingAlert:
+              d.longSittingAlert !== undefined || d.long_sitting_alert !== undefined
+                ? Boolean(d.longSittingAlert ?? d.long_sitting_alert)
+                : undefined,
             counters: {
               sittingSeconds: clean(d.sittingSeconds),
               standingSeconds: clean(d.standingSeconds),
@@ -290,6 +318,8 @@ export function watchPiTimeStats(
               badPostureSeconds: clean(d.badPostureSeconds),
               continuousSittingSeconds: clean(d.continuousSittingSeconds),
               continuousStandingSeconds: clean(d.continuousStandingSeconds),
+              nextStandReminderAt,
+              nextStandReminderInSec,
             },
           });
         },

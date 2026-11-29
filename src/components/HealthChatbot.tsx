@@ -134,6 +134,8 @@ const THRESHOLD_LABELS: Record<string, { label: string; unit: string }> = {
   longIncorrectSec: { label: 'Sai tư thế lâu', unit: 'giây' },
   longSittingSec: { label: 'Ngồi lâu', unit: 'giây' },
   standingTargetSec: { label: 'Mục tiêu đứng', unit: 'giây' },
+  standingResetSec: { label: 'Đứng reset ngồi', unit: 'giây' },
+  standReminderRepeatSec: { label: 'Nhắc đứng lại', unit: 'giây' },
   biometricReminderSec: { label: 'Nhắc đo sinh hiệu', unit: 'giây' },
 };
 
@@ -487,6 +489,8 @@ export const HealthChatbot: React.FC<HealthChatbotProps> = ({
         longIncorrectSec: 120,
         longSittingSec: 2700,
         standingTargetSec: 300,
+        standingResetSec: 300,
+        standReminderRepeatSec: 300,
         soundEnabled: true,
         voiceAlertEnabled: true,
         outOfZoneAlertEnabled: true,
@@ -742,7 +746,8 @@ export const HealthChatbot: React.FC<HealthChatbotProps> = ({
         },
         thresholds: thresholds || {
           hrMin: 55, hrMax: 110, spo2Min: 94, incorrectPostureSec: 20, longIncorrectSec: 120,
-          longSittingSec: 2700, standingTargetSec: 300, soundEnabled: true, voiceAlertEnabled: true,
+          longSittingSec: 2700, standingTargetSec: 300, standingResetSec: 300, standReminderRepeatSec: 300,
+          soundEnabled: true, voiceAlertEnabled: true,
           outOfZoneAlertEnabled: true, browserNotificationEnabled: false
         },
         currentUser: (userProfile as AuthUser) || null,

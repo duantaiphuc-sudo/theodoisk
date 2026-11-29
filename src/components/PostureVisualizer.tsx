@@ -27,15 +27,24 @@ export const PostureVisualizer: React.FC<PostureVisualizerProps> = ({ telemetry,
     }
   }, [image]);
 
-  const isCameraError = 
-    (postureStatus === -1 && trackingActive === false) ||
-    Boolean(postureLabel && (
-      postureLabel.toLowerCase().includes('lỗi') || 
-      postureLabel.toLowerCase().includes('error') || 
-      postureLabel.toLowerCase().includes('mất camera') ||
-      postureLabel.toLowerCase().includes('cam')
-    ));
-  const isVerifying = !isCameraError && postureStatus === -1 && trackingActive === true;
+  const labelLower = (postureLabel || '').toLowerCase();
+  const isFaceAuthWaitingLabel =
+    labelLower.includes('xác thực') ||
+    labelLower.includes('xac thuc') ||
+    labelLower.includes('verified') ||
+    labelLower.includes('đang xác nhận') ||
+    labelLower.includes('chờ');
+
+  const isCameraError =
+    (postureStatus === -1 && trackingActive === false && !isFaceAuthWaitingLabel && labelLower !== 'chưa có dữ liệu') ||
+    Boolean(
+      postureLabel &&
+        (labelLower.includes('lỗi') ||
+          labelLower.includes('error') ||
+          labelLower.includes('mất camera') ||
+          labelLower.includes('ngắt kết nối'))
+    );
+  const isVerifying = !isCameraError && postureStatus === -1;
 
   if (!hasData) {
     return (
@@ -104,8 +113,8 @@ export const PostureVisualizer: React.FC<PostureVisualizerProps> = ({ telemetry,
       color: 'rose',
     },
     4: {
-      title: 'Cảnh báo: Ngồi một chỗ quá thời gian khuyến nghị',
-      desc: 'Bạn đã ngồi làm việc liên tục vượt ngưỡng an toàn. Nguy cơ tắc nghẽn tĩnh mạch chi dưới và thoái hóa cột sống.',
+      title: 'Không xác định tư thế (dữ liệu cũ) • Ngồi quá lâu',
+      desc: 'Bản ghi cũ chỉ lưu dấu hiệu đã ngồi liên tục vượt ngưỡng an toàn (không thể khôi phục tư thế đúng/sai gốc).',
       tip: 'Quy tắc 20-20-20: Đứng dậy đi lấy nước, vươn vai và nhìn xa 6 mét trong 20 giây.',
       color: 'amber',
     },
@@ -123,15 +132,16 @@ export const PostureVisualizer: React.FC<PostureVisualizerProps> = ({ telemetry,
     },
   };
 
-  const isStanding = postureStatus === 5 || Boolean(postureLabel && postureLabel.toLowerCase().includes('đứng'));
-  const isOutOfZone = !isCameraError && !isVerifying && !isStanding && (inZone === false || trackingActive === false || Boolean(postureLabel && postureLabel.toLowerCase().includes('ngoài vùng')));
-  const isAbsent = !isCameraError && !isVerifying && !isStanding && (postureStatus === 2 || isOutOfZone || Boolean(postureLabel && postureLabel.toLowerCase().includes('vắng')));
+  const isStanding = postureStatus === 5 || labelLower.includes('đứng');
+  const isOutOfZone = !isCameraError && !isVerifying && !isStanding && (inZone === false || trackingActive === false || labelLower.includes('ngoài vùng'));
+  const isAbsent = !isCameraError && !isVerifying && !isStanding && (postureStatus === 2 || isOutOfZone || labelLower.includes('vắng'));
 
   const currentAdvice = isCameraError ? adviceMap.camera_error : (isVerifying ? adviceMap.verifying : (isAbsent ? adviceMap[2] : (adviceMap[postureStatus] || adviceMap[0])));
 
   const isGood = !isCameraError && !isAbsent && !isVerifying && postureStatus === 0;
   const isBad = !isCameraError && !isAbsent && !isVerifying && (postureStatus === 1 || postureStatus === 3);
-  const isSittingLong = !isCameraError && !isAbsent && !isVerifying && postureStatus === 4;
+  const isLegacyLong = !isCameraError && !isAbsent && !isVerifying && postureStatus === 4;
+  const isSittingLong = !isCameraError && !isAbsent && !isVerifying && (Boolean(telemetry.longSittingAlert) || postureStatus === 4);
 
   return (
     <div className={`rounded-2xl glass-panel p-4 sm:p-5 lg:p-6 flex flex-col justify-between ${className || ''}`}>
@@ -192,11 +202,26 @@ export const PostureVisualizer: React.FC<PostureVisualizerProps> = ({ telemetry,
             isGood ? 'bg-[#B2F5BE] text-slate-950' :
             isBad ? 'bg-[#FBC2C8] text-slate-950 animate-pulse' :
             isStanding ? 'bg-[#BAE0EC] text-slate-950' :
-            isSittingLong ? 'bg-[#FDE68A] text-slate-950' :
+            isLegacyLong ? 'bg-slate-200 text-slate-900' :
             'bg-slate-100 text-slate-700'
           }`}>
-            {isCameraError ? 'LỖI CAMERA' : isVerifying ? 'ĐANG ĐO' : isAbsent ? 'NGOÀI VÙNG' : postureLabel}
+            {isCameraError
+              ? 'LỖI CAMERA'
+              : isVerifying
+              ? (isFaceAuthWaitingLabel ? 'CHỜ XÁC THỰC' : 'ĐANG ĐO')
+              : isAbsent
+              ? 'NGOÀI VÙNG'
+              : isLegacyLong
+              ? 'Không xác định (dữ liệu cũ)'
+              : postureLabel}
           </span>
+          {isSittingLong && (
+            <span className={`px-2.5 py-1 rounded-full text-[10px] sm:text-xs font-extrabold uppercase tracking-wider border-[1.5px] border-slate-800 whitespace-nowrap ${
+              isStanding ? 'bg-indigo-100 text-indigo-950' : 'bg-[#FDE68A] text-slate-950'
+            }`}>
+              {isStanding ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu'}
+            </span>
+          )}
         </div>
       </div>
 
@@ -380,7 +405,19 @@ export const PostureVisualizer: React.FC<PostureVisualizerProps> = ({ telemetry,
             {/* Bottom status bar in visualizer box to ground the illustration */}
             <div className="relative z-10 w-full pt-2 mt-auto border-t border-slate-200/70 flex items-center justify-between text-[11px] text-slate-700">
               <span className="font-bold">
-                {isCameraError ? 'Camera USB: Ngắt kết nối' : isAbsent ? 'Ghế trống: Vắng mặt' : isStanding ? 'Tư thế: Đứng làm việc' : isGood ? 'Đốt sống: Chuẩn S' : (postureStatus === 3 ? 'Cột sống: Sai tư thế lâu' : 'Cột sống: Sai tư thế')}
+                {isCameraError
+                  ? 'Camera USB: Ngắt kết nối'
+                  : isAbsent
+                  ? 'Ghế trống: Vắng mặt'
+                  : isStanding
+                  ? 'Tư thế: Đứng làm việc'
+                  : isGood
+                  ? 'Đốt sống: Chuẩn S'
+                  : isLegacyLong
+                  ? 'Dữ liệu cũ: Không xác định'
+                  : postureStatus === 3
+                  ? 'Cột sống: Sai tư thế lâu'
+                  : 'Cột sống: Sai tư thế'}
               </span>
               <span className="font-mono font-extrabold text-slate-800">
                 {telemetry.angleNeck !== undefined ? `${telemetry.angleNeck}° cổ` : '90°'}

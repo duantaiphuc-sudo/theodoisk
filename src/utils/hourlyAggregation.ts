@@ -124,13 +124,15 @@ export function aggregateTelemetryByHour(
       b.standingCount++;
     } else if (postureStatus === 2 || postureStatus === -1 || label.includes('vắng') || (log as any).inZone === false) {
       b.absentCount++;
-    } else if (postureStatus === 1 || postureStatus === 3 || postureStatus === 4 || label.includes('sai') || label.includes('gù') || label.includes('cúi')) {
+    } else if (postureStatus === 4 || label.includes('dữ liệu cũ')) {
+      // Legacy 4: không suy diễn thành ngồi đúng, ngồi sai hoặc vắng mặt
+    } else if (postureStatus === 1 || postureStatus === 3 || label.includes('sai') || label.includes('gù') || label.includes('cúi')) {
       b.badCount++;
     } else if (postureStatus === 0 || label.includes('đúng') || label.includes('chuẩn')) {
       b.goodCount++;
     }
 
-    if (Boolean(log.hasAlert || (log as any).alertType)) {
+    if (Boolean(log.hasAlert || (log as any).longSittingAlert || postureStatus === 4 || (log as any).alertType)) {
       b.alertCount++;
     }
   });
@@ -140,7 +142,7 @@ export function aggregateTelemetryByHour(
   for (let h = earliestHour; h <= latestHour; h++) {
     const b = buckets[h];
     const hStr = String(h).padStart(2, '0');
-    const hasData = b.sampleCount > 0 && (b.bpmValues.length > 0 || b.spo2Values.length > 0 || b.goodCount > 0 || b.badCount > 0);
+    const hasData = b.sampleCount > 0 && (b.bpmValues.length > 0 || b.spo2Values.length > 0 || b.goodCount > 0 || b.badCount > 0 || b.standingCount > 0);
 
     const avgBpm = b.bpmValues.length > 0 
       ? Math.round(b.bpmValues.reduce((acc, v) => acc + v, 0) / b.bpmValues.length) 

@@ -89,23 +89,26 @@ export const AdminQueryCharts: React.FC<AdminQueryChartsProps> = ({
 
       if (status === 5 || label.includes('đứng')) {
         standing++;
-      } else if (status === 2 || status === -1 || d.inZone === false || label.includes('vắng') || label.includes('rời ghế') || label.includes('ngoài')) {
+      } else if (status === 2 || d.inZone === false || label.includes('vắng') || label.includes('rời ghế') || label.includes('ngoài')) {
         absent++;
-      } else if (status === 1 || status === 3 || status === 4 || label.includes('sai') || label.includes('gù') || label.includes('cúi')) {
+      } else if (status === 4 || status === -1 || label.includes('dữ liệu cũ') || label.includes('chưa xác định')) {
+        // Bỏ qua mã cũ 4 và trạng thái chưa xác thực -1 khỏi phân bổ tư thế đúng/sai/vắng
+      } else if (status === 1 || status === 3 || label.includes('sai') || label.includes('gù') || label.includes('cúi')) {
         bad++;
-      } else {
+      } else if (status === 0 || label.includes('đúng') || label.includes('chuẩn')) {
         good++;
       }
     });
 
-    let pGood = Math.round((good / total) * 100);
-    let pBad = Math.round((bad / total) * 100);
-    let pStanding = Math.round((standing / total) * 100);
-    let pAbsent = Math.round((absent / total) * 100);
+    const countedTotal = good + bad + standing + absent;
+    let pGood = countedTotal > 0 ? Math.round((good / countedTotal) * 100) : 0;
+    let pBad = countedTotal > 0 ? Math.round((bad / countedTotal) * 100) : 0;
+    let pStanding = countedTotal > 0 ? Math.round((standing / countedTotal) * 100) : 0;
+    let pAbsent = countedTotal > 0 ? Math.round((absent / countedTotal) * 100) : 0;
 
     // Chuẩn hóa tổng chính xác 100% không bị chênh lệch do làm tròn
     const sum = pGood + pBad + pStanding + pAbsent;
-    if (sum !== 100 && total > 0) {
+    if (sum !== 100 && countedTotal > 0) {
       const diff = 100 - sum;
       if (pGood >= pBad && pGood >= pStanding && pGood >= pAbsent) pGood += diff;
       else if (pBad >= pStanding && pBad >= pAbsent) pBad += diff;

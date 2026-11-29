@@ -48,6 +48,7 @@ import { loadCompanyBonusPolicy, calculateEmployeeBonus, formatCurrencyVND } fro
 import { Award, Sparkles } from 'lucide-react';
 import { exportHealthReportToPDF } from '../services/pdfExportService';
 import { AdminQueryCharts } from './AdminQueryCharts';
+import { getLogPostureDisplay, getLogAlertBadges, isRecordLongSitting } from './HistoryLogs';
 
 export interface RealtimeMetricsProps {
   bpm: number;
@@ -59,6 +60,7 @@ export interface RealtimeMetricsProps {
   angleNeck?: number;
   compact?: boolean;
   hasAlert?: boolean;
+  longSittingAlert?: boolean;
 }
 
 export const RealtimeMetrics: React.FC<RealtimeMetricsProps> = React.memo(({
@@ -70,7 +72,8 @@ export const RealtimeMetrics: React.FC<RealtimeMetricsProps> = React.memo(({
   inZone = true,
   angleNeck,
   compact = false,
-  hasAlert = false
+  hasAlert = false,
+  longSittingAlert = false
 }) => {
   const displayBpm = isOnline && bpm > 0 ? bpm : 0;
   const displaySpo2 = isOnline && spo2 > 0 ? spo2 : 0;
@@ -84,7 +87,7 @@ export const RealtimeMetrics: React.FC<RealtimeMetricsProps> = React.memo(({
     else if (postureStatus === 5) postureBadgeStyle = 'bg-indigo-50 text-indigo-700 border-indigo-200 font-bold';
     else if (postureStatus === 1) postureBadgeStyle = 'bg-rose-50 text-rose-700 border-rose-200';
     else if (postureStatus === 3) postureBadgeStyle = 'bg-rose-100 text-rose-800 border-rose-300 font-extrabold';
-    else if (postureStatus === 2) postureBadgeStyle = 'bg-amber-50 text-amber-800 border-amber-200';
+    else if (postureStatus === 2 || postureStatus === 4) postureBadgeStyle = 'bg-amber-50 text-amber-800 border-amber-200';
   }
 
   if (compact) {
@@ -186,10 +189,21 @@ export const RealtimeMetrics: React.FC<RealtimeMetricsProps> = React.memo(({
             {inZone ? 'Trong vùng camera' : 'Ngoài vùng camera'}
           </span>
         </div>
-        <div className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between ${postureBadgeStyle}`}>
-          <span className="truncate">{postureLabel}</span>
-          {hasAlert && <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />}
+        <div className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${postureBadgeStyle}`}>
+          <span className="truncate">{postureStatus === 4 ? 'Không xác định (dữ liệu cũ)' : postureLabel}</span>
+          {(hasAlert || longSittingAlert || postureStatus === 4) && <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />}
         </div>
+        {isOnline && (longSittingAlert || postureStatus === 4) && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+              postureStatus === 5
+                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}>
+              {postureStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu'}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -442,6 +456,8 @@ export const EmployeeList: React.FC<EmployeeListProps> = React.memo(({
             const postureLabel = isOnline ? (live?.postureLabel || user.currentPostureText || 'Chưa có dữ liệu') : 'Chưa có dữ liệu';
             const isUserSimulating = isOnline ? Boolean(live?.isSimulating || (currentUser && (user.id === currentUser.id || (user.email && currentUser.email && user.email.toLowerCase() === currentUser.email.toLowerCase())) && isSimulating)) : false;
 
+            const longSittingAlert = isOnline ? Boolean(live?.longSittingAlert || postureStatus === 4) : false;
+
             return (
               <motion.div
                 key={`${user.id}_${user.email}`}
@@ -514,6 +530,7 @@ export const EmployeeList: React.FC<EmployeeListProps> = React.memo(({
                     angleNeck={live?.angleNeck}
                     compact={true}
                     hasAlert={hasAlert}
+                    longSittingAlert={longSittingAlert}
                   />
 
                   <div className="space-y-1.5">
@@ -523,17 +540,28 @@ export const EmployeeList: React.FC<EmployeeListProps> = React.memo(({
                         {live?.inZone === false ? 'Ngoài vùng camera' : 'Trong vùng camera'}
                       </span>
                     </div>
-                    <div className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                    <div className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
                       postureStatus === 0 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
                       postureStatus === 5 ? 'bg-indigo-50 text-indigo-700 border-indigo-200 font-bold' :
                       postureStatus === 1 ? 'bg-rose-50 text-rose-700 border-rose-200' :
                       postureStatus === 3 ? 'bg-rose-100 text-rose-800 border-rose-300 font-extrabold' :
-                      postureStatus === 2 ? 'bg-amber-50 text-amber-800 border-amber-200' :
+                      postureStatus === 2 || postureStatus === 4 ? 'bg-amber-50 text-amber-800 border-amber-200' :
                       'bg-slate-100 text-slate-600 border-slate-200'
                     }`}>
-                      <span className="truncate">{postureLabel}</span>
+                      <span className="truncate">{postureStatus === 4 ? 'Không xác định (dữ liệu cũ)' : postureLabel}</span>
                       {hasAlert && <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />}
                     </div>
+                    {longSittingAlert && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+                          postureStatus === 5
+                            ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}>
+                          {postureStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu'}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-100 font-mono">
@@ -614,9 +642,11 @@ export const EmployeeList: React.FC<EmployeeListProps> = React.memo(({
 
                     if (userLogs.length > 0) {
                       const goodLogs = userLogs.filter(l => l.postureStatus === 0).length;
+                      const badLogs = userLogs.filter(l => l.postureStatus === 1 || l.postureStatus === 3).length;
+                      const evaluableSitting = goodLogs + badLogs;
                       const standLogs = userLogs.filter(l => l.postureStatus === 5).length;
-                      const alertLogs = userLogs.filter(l => Boolean(l.hasAlert || l.alertType)).length;
-                      posturePts = Math.round((goodLogs / userLogs.length) * 100);
+                      const alertLogs = userLogs.filter(l => Boolean(l.hasAlert || l.alertType || isRecordLongSitting(l))).length;
+                      posturePts = evaluableSitting > 0 ? Math.round((goodLogs / evaluableSitting) * 100) : (standLogs > 0 ? 100 : 80);
                       breakPts = standLogs > 0 ? Math.min(100, 70 + standLogs * 10) : 60;
                       vitalPts = Math.max(40, 100 - (alertLogs * 8));
                     } else if (hasLiveSignal) {
@@ -782,7 +812,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     error?: string;
   } | null>(null);
   const [querySearch, setQuerySearch] = useState('');
-  const [queryStatusFilter, setQueryStatusFilter] = useState<'all' | 'good' | 'bad' | 'alerts'>('all');
+  const [queryStatusFilter, setQueryStatusFilter] = useState<'all' | 'good' | 'bad' | 'long_sitting' | 'alerts'>('all');
 
   const memberGroupStats = useMemo(() => {
     if (!supabaseQueryResult?.data) return [];
@@ -794,6 +824,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       good: number;
       bad: number;
       standing: number;
+      longSitting: number;
       alerts: number;
       sumBpm: number;
       countBpm: number;
@@ -805,6 +836,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     supabaseQueryResult.data.forEach(d => {
       const key = d.userId || d.userName || 'unknown';
+      const isLongSit = isRecordLongSitting(d);
       if (!map[key]) {
         map[key] = {
           userId: d.userId || key,
@@ -814,13 +846,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           good: 0,
           bad: 0,
           standing: 0,
+          longSitting: 0,
           alerts: 0,
           sumBpm: 0,
           countBpm: 0,
           sumSpo2: 0,
           countSpo2: 0,
           latestTime: `${d.timeFormatted} ${d.dateFormatted}`,
-          latestPosture: d.postureLabel,
+          latestPosture: getLogPostureDisplay(d).label,
         };
       }
       const item = map[key];
@@ -828,7 +861,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (d.postureStatus === 0) item.good++;
       if (d.postureStatus === 1 || d.postureStatus === 3) item.bad++;
       if (d.postureStatus === 5) item.standing++;
-      if (d.hasAlert) item.alerts++;
+      if (isLongSit) item.longSitting++;
+      if (d.hasAlert || isLongSit) item.alerts++;
       if (d.bpm > 0) {
         item.sumBpm += d.bpm;
         item.countBpm++;
@@ -847,7 +881,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return supabaseQueryResult.data.filter(log => {
       if (queryStatusFilter === 'good' && log.postureStatus !== 0) return false;
       if (queryStatusFilter === 'bad' && log.postureStatus !== 1 && log.postureStatus !== 3) return false;
-      if (queryStatusFilter === 'alerts' && !log.hasAlert) return false;
+      if (queryStatusFilter === 'long_sitting' && !isRecordLongSitting(log)) return false;
+      if (queryStatusFilter === 'alerts' && !log.hasAlert && !isRecordLongSitting(log)) return false;
 
       if (!querySearch.trim()) return true;
       const q = querySearch.toLowerCase();
@@ -855,6 +890,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         (log.userName || '').toLowerCase().includes(q) ||
         (log.userEmail || '').toLowerCase().includes(q) ||
         (log.postureLabel || '').toLowerCase().includes(q) ||
+        (log.alertType || '').toLowerCase().includes(q) ||
         (log.timeFormatted || '').toLowerCase().includes(q) ||
         (log.dateFormatted || '').toLowerCase().includes(q)
       );
@@ -899,17 +935,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleExportQueryCSV = useCallback(() => {
     if (!supabaseQueryResult || supabaseQueryResult.data.length === 0) return;
-    const headers = ['ID', 'Thời gian', 'Thành viên', 'Email', 'Tư thế', 'Nhịp tim', 'SpO2', 'Cảnh báo'];
-    const rows = supabaseQueryResult.data.map(d => [
-      d.id,
-      d.timestamp,
-      `"${d.userName || ''}"`,
-      d.userEmail || '',
-      `"${d.postureLabel}"`,
-      d.bpm,
-      d.spo2,
-      d.hasAlert ? 'CÓ' : 'KHÔNG'
-    ]);
+    const headers = [
+      'ID',
+      'Thời gian',
+      'Thành viên',
+      'Email',
+      'Tư thế',
+      'Nhịp tim',
+      'SpO2',
+      'Cảnh báo ngồi quá lâu',
+      'Thời gian ngồi liên tục (s)',
+      'Cảnh báo chung',
+      'Chi tiết cảnh báo',
+    ];
+    const rows = supabaseQueryResult.data.map(d => {
+      const postureDisplay = getLogPostureDisplay(d).label;
+      const isLongSit = isRecordLongSitting(d);
+      const longSitLabel = isLongSit
+        ? (d.postureStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu')
+        : 'Không';
+      const badgeText = getLogAlertBadges(d).map(b => b.label).join(' • ') || (d.hasAlert ? 'Cảnh báo' : 'Bình thường');
+      return [
+        d.id,
+        d.timestamp,
+        `"${(d.userName || '').replace(/"/g, '""')}"`,
+        d.userEmail || '',
+        `"${postureDisplay.replace(/"/g, '""')}"`,
+        d.bpm,
+        d.spo2,
+        `"${longSitLabel}"`,
+        typeof d.continuousSittingSeconds === 'number' ? d.continuousSittingSeconds : '',
+        d.hasAlert || isLongSit ? 'CÓ' : 'KHÔNG',
+        `"${badgeText.replace(/"/g, '""')}"`,
+      ];
+    });
     const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
@@ -1125,7 +1184,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       const isRecent = isHeartbeatValid;
-      const hasAlert = isOnline && Boolean(live?.hasAlert || (live && (live.postureStatus === 1 || live.postureStatus === 3)));
+      const isLongSit = Boolean(live?.longSittingAlert || live?.postureStatus === 4);
+      const hasAlert = isOnline && Boolean(live?.hasAlert || isLongSit || (live && (live.postureStatus === 1 || live.postureStatus === 3)));
       const isBadPosture = isOnline && (live?.postureStatus === 1 || live?.postureStatus === 3);
 
       return {
@@ -1143,16 +1203,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const offlineCount = useMemo(() => usersWithTelemetry.filter(item => !item.isOnline).length, [usersWithTelemetry]);
   const alertCount = useMemo(() => usersWithTelemetry.filter(item => item.hasAlert).length, [usersWithTelemetry]);
   const badPostureCount = useMemo(() => usersWithTelemetry.filter(item => item.isBadPosture).length, [usersWithTelemetry]);
-  const goodPostureCount = useMemo(() => usersWithTelemetry.filter(item => item.isOnline && !item.isBadPosture).length, [usersWithTelemetry]);
-  const goodPostureRatio = onlineCount > 0 ? Math.round((goodPostureCount / onlineCount) * 100) : 100;
+  const goodPostureCount = useMemo(() => usersWithTelemetry.filter(item => item.isOnline && item.live?.postureStatus === 0).length, [usersWithTelemetry]);
+  const sittingOnlineCount = useMemo(() => usersWithTelemetry.filter(item => item.isOnline && (item.live?.postureStatus === 0 || item.live?.postureStatus === 1 || item.live?.postureStatus === 3)).length, [usersWithTelemetry]);
+  const goodPostureRatio = sittingOnlineCount > 0 ? Math.round((goodPostureCount / sittingOnlineCount) * 100) : 100;
 
   const activeAlerts: AlertData[] = useMemo(() => {
     const list: AlertData[] = [];
     usersWithTelemetry.forEach(item => {
       if (item.hasAlert && item.live) {
-        let message = item.live.postureWarning || item.live.postureLabel || 'Phát hiện tư thế ngồi sai chuẩn';
+        const isLongSit = Boolean(item.live.longSittingAlert || item.live.postureStatus === 4);
+        const postureMsg = item.live.postureStatus === 3
+          ? 'Sai tư thế lâu'
+          : item.live.postureStatus === 1
+          ? 'Ngồi sai tư thế'
+          : null;
+        const longSitMsg = isLongSit
+          ? (item.live.postureStatus === 5 ? 'Đang trong chu kỳ nghỉ (chưa đủ thời gian đứng reset)' : 'Ngồi quá lâu')
+          : null;
+        let message = item.live.postureWarning || [postureMsg, longSitMsg].filter(Boolean).join(' • ') || item.live.postureLabel || 'Phát hiện cảnh báo sức khỏe';
         let type: 'posture' | 'biometric' | 'zone' = 'posture';
-        let severity: 'critical' | 'warning' = 'warning';
+        let severity: 'critical' | 'warning' = item.live.postureStatus === 3 ? 'critical' : 'warning';
 
         if (item.live.bpm && (item.live.bpm < 50 || item.live.bpm > 110)) {
           message = `Nhịp tim bất thường: ${item.live.bpm} BPM`;
@@ -1715,7 +1785,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-sans">
                     {memberGroupStats.map((stat, idx) => {
-                      const goodRatio = stat.total > 0 ? Math.round((stat.good / stat.total) * 100) : 0;
+                      const evaluableSitting = stat.good + stat.bad;
+                      const goodRatio = evaluableSitting > 0 ? Math.round((stat.good / evaluableSitting) * 100) : (stat.standing > 0 ? 100 : 0);
                       const avgBpm = stat.countBpm > 0 ? Math.round(stat.sumBpm / stat.countBpm) : 0;
                       const avgSpo2 = stat.countSpo2 > 0 ? Number((stat.sumSpo2 / stat.countSpo2).toFixed(1)) : 0;
 
@@ -1735,7 +1806,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </td>
                           <td className="p-3 text-center">
                             {stat.total > 0 ? (() => {
-                              const posturePts = Math.round((stat.good / stat.total) * 100);
+                              const posturePts = evaluableSitting > 0 ? Math.round((stat.good / evaluableSitting) * 100) : (stat.standing > 0 ? 100 : 80);
                               const breakPts = stat.standing > 0 ? Math.min(100, 70 + stat.standing * 10) : 60;
                               const vitalPts = Math.max(40, 100 - (stat.alerts * 8));
                               const taskPts = 85;
@@ -1823,6 +1894,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   { id: 'all', label: 'Tất cả' },
                   { id: 'good', label: 'Đúng tư thế' },
                   { id: 'bad', label: 'Sai tư thế' },
+                  { id: 'long_sitting', label: 'Ngồi quá lâu' },
                   { id: 'alerts', label: 'Có cảnh báo' },
                 ].map(s => (
                   <button
@@ -1868,9 +1940,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   ) : (
                     filteredQueryLogs.map((row, idx) => {
-                      const isGood = row.postureStatus === 0;
-                      const isBad = row.postureStatus === 1 || row.postureStatus === 3;
-                      const isStanding = row.postureStatus === 5;
+                      const postureInfo = getLogPostureDisplay(row);
+                      const alertBadges = getLogAlertBadges(row);
 
                       return (
                         <tr key={row.id || idx} className="hover:bg-slate-50/80 transition">
@@ -1885,15 +1956,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </td>
                           <td className="p-3">
                             <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${
-                              isGood 
+                              postureInfo.category === 'good'
                                 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : isBad
+                                : postureInfo.category === 'bad'
                                 ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                                : isStanding
+                                : postureInfo.category === 'standing'
                                 ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                : postureInfo.category === 'legacy_unknown' || postureInfo.category === 'presence'
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
                                 : 'bg-slate-100 text-slate-700 border border-slate-200'
                             }`}>
-                              {row.postureLabel || 'Chưa xác định'}
+                              {postureInfo.label}
                             </span>
                           </td>
                           <td className="p-3 text-center font-mono font-bold text-rose-600">
@@ -1903,12 +1976,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {row.spo2 > 0 ? `${row.spo2}%` : '--'}
                           </td>
                           <td className="p-3 text-center">
-                            {row.hasAlert ? (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 whitespace-nowrap">
-                                CẢNH BÁO
-                              </span>
+                            {alertBadges.length > 0 ? (
+                              <div className="flex flex-wrap items-center justify-center gap-1">
+                                {alertBadges.map(badge => (
+                                  <span
+                                    key={badge.key}
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+                                      badge.tone === 'rose'
+                                        ? 'bg-rose-100 text-rose-800 border-rose-200'
+                                        : badge.tone === 'indigo'
+                                        ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                                        : 'bg-amber-100 text-amber-800 border-amber-200'
+                                    }`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                ))}
+                              </div>
                             ) : (
-                              <span className="text-slate-400 text-[11px]">—</span>
+                              <span className="text-slate-400 text-[11px]">Bình thường</span>
                             )}
                           </td>
                           <td className="p-3 text-right">
@@ -2059,9 +2145,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   if (userLogs.length > 0) {
                     const goodLogs = userLogs.filter(l => l.postureStatus === 0).length;
+                    const badLogs = userLogs.filter(l => l.postureStatus === 1 || l.postureStatus === 3).length;
+                    const evaluableSitting = goodLogs + badLogs;
                     const standLogs = userLogs.filter(l => l.postureStatus === 5).length;
-                    const alertLogs = userLogs.filter(l => Boolean(l.hasAlert || l.alertType)).length;
-                    posturePts = Math.round((goodLogs / userLogs.length) * 100);
+                    const alertLogs = userLogs.filter(l => Boolean(l.hasAlert || l.alertType || isRecordLongSitting(l))).length;
+                    posturePts = evaluableSitting > 0 ? Math.round((goodLogs / evaluableSitting) * 100) : (standLogs > 0 ? 100 : 80);
                     breakPts = standLogs > 0 ? Math.min(100, 70 + standLogs * 10) : 60;
                     vitalPts = Math.max(40, 100 - (alertLogs * 8));
                   } else if (hasLiveSignal && liveTelemetry) {
@@ -2164,7 +2252,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     inZone={detailTelemetry?.inZone !== false && telemetryMap[selectedUserForDetail.id]?.inZone !== false}
                     angleNeck={detailTelemetry?.angleNeck ?? telemetryMap[selectedUserForDetail.id]?.angleNeck ?? 155}
                     compact={false}
-                    hasAlert={Boolean(detailTelemetry?.hasAlert || (detailTelemetry && (detailTelemetry.postureStatus === 1 || detailTelemetry.postureStatus === 3)))}
+                    hasAlert={Boolean(detailTelemetry?.hasAlert || detailTelemetry?.longSittingAlert || (detailTelemetry && (detailTelemetry.postureStatus === 1 || detailTelemetry.postureStatus === 3 || detailTelemetry.postureStatus === 4)))}
+                    longSittingAlert={Boolean(detailTelemetry?.longSittingAlert ?? telemetryMap[selectedUserForDetail.id]?.longSittingAlert ?? detailTelemetry?.postureStatus === 4)}
                   />
 
                   <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
@@ -2334,12 +2423,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   return log.postureStatus === 1 || log.postureStatus === 3;
                                 }
                                 if (detailHistoryFilter === 'alerts') {
-                                  return !!log.hasAlert || !!log.alertType;
+                                  return !!log.hasAlert || !!log.alertType || isRecordLongSitting(log);
                                 }
                                 return true;
                               })
                               .slice(0, 50)
-                              .map((item, idx) => (
+                              .map((item, idx) => {
+                                const postureInfo = getLogPostureDisplay(item);
+                                const badges = getLogAlertBadges(item);
+                                return (
                                 <tr key={item.id || idx} className="hover:bg-slate-50 transition">
                                   <td className="p-2.5 font-mono text-slate-600 whitespace-nowrap">
                                     <span className="font-bold text-slate-900">{item.timeFormatted || '--:--'}</span>
@@ -2353,22 +2445,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   </td>
                                   <td className="p-2.5">
                                     <span className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-block whitespace-nowrap ${
-                                      item.postureStatus === 0 
+                                      postureInfo.category === 'good'
                                         ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                        : item.postureStatus === 1 || item.postureStatus === 3
+                                        : postureInfo.category === 'bad'
                                         ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                        : postureInfo.category === 'standing'
+                                        ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                        : postureInfo.category === 'legacy_unknown' || postureInfo.category === 'presence'
+                                        ? 'bg-amber-50 text-amber-800 border border-amber-200'
                                         : 'bg-slate-100 text-slate-600 border border-slate-200'
                                     }`}>
-                                      {item.postureLabel || 'Bình thường'}
+                                      {postureInfo.label}
                                     </span>
                                   </td>
                                   <td className="p-2.5 text-center">
-                                    {item.hasAlert || item.alertType ? (
-                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
-                                        {item.alertType || 'Cảnh báo'}
-                                      </span>
+                                    {badges.length > 0 ? (
+                                      <div className="flex flex-wrap items-center justify-center gap-1">
+                                        {badges.map(b => (
+                                          <span
+                                            key={b.key}
+                                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
+                                              b.tone === 'rose'
+                                                ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                                : b.tone === 'indigo'
+                                                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                                            }`}
+                                          >
+                                            {b.label}
+                                          </span>
+                                        ))}
+                                      </div>
                                     ) : (
-                                      <span className="text-slate-300">-</span>
+                                      <span className="text-slate-400 text-[10px]">Bình thường</span>
                                     )}
                                   </td>
                                   <td className="p-2.5 text-center">
@@ -2377,7 +2486,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     </span>
                                   </td>
                                 </tr>
-                              ))
+                                );
+                              })
                           )}
                         </tbody>
                       </table>

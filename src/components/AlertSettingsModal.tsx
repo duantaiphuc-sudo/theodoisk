@@ -323,8 +323,27 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
     setSaveSuccess('');
     setIsSaving(true);
     try {
-      const standReset = Number(local.standingResetSec ?? 300);
-      const bioReminder = Number(local.biometricReminderSec ?? 1800);
+      const standReset =
+        local.standingResetSec !== undefined &&
+        local.standingResetSec !== null &&
+        (local.standingResetSec as any) !== '' &&
+        Number.isFinite(Number(local.standingResetSec))
+          ? Math.max(0, Math.round(Number(local.standingResetSec)))
+          : 300;
+      const standRepeat =
+        local.standReminderRepeatSec !== undefined &&
+        local.standReminderRepeatSec !== null &&
+        (local.standReminderRepeatSec as any) !== '' &&
+        Number.isFinite(Number(local.standReminderRepeatSec))
+          ? Math.max(0, Math.round(Number(local.standReminderRepeatSec)))
+          : 300;
+      const bioReminder =
+        local.biometricReminderSec !== undefined &&
+        local.biometricReminderSec !== null &&
+        (local.biometricReminderSec as any) !== '' &&
+        Number.isFinite(Number(local.biometricReminderSec))
+          ? Math.max(0, Math.round(Number(local.biometricReminderSec)))
+          : 1800;
       const longInc = Number(
         local.longIncorrectSec !== undefined &&
           local.longIncorrectSec !== null &&
@@ -339,8 +358,9 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
         longIncorrectSec: longInc,
         longSittingSec: Number(local.longSittingSec || 0),
         standingTargetSec: Number(local.standingTargetSec || 0),
-        standingResetSec: Number.isFinite(standReset) ? standReset : 300,
-        biometricReminderSec: Number.isFinite(bioReminder) ? bioReminder : 1800,
+        standingResetSec: standReset,
+        standReminderRepeatSec: standRepeat,
+        biometricReminderSec: bioReminder,
         hrMin: Number(local.hrMin || 0),
         hrMax: Number(local.hrMax || 0),
         spo2Min: Number(local.spo2Min || 0),
@@ -611,20 +631,21 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Nhóm 3: Chu kỳ làm việc Đứng - Ngồi Sit-to-Stand (3 cột thẳng hàng) */}
+          {/* Nhóm 3: Chu kỳ làm việc Đứng - Ngồi Sit-to-Stand (4 cột cân đối) */}
           <div className="p-3.5 rounded-xl bg-[#FAF7F0] border-[1.5px] border-slate-800 shadow-[0_2px_0_#1E293B] space-y-2.5">
             <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-indigo-500 border border-slate-800"></span>
               <span>3. Chu kỳ làm việc Đứng - Ngồi (Sit-to-Stand)</span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-stretch">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 items-stretch">
               <div className="flex flex-col justify-between p-2.5 rounded-xl bg-white border-[1.5px] border-slate-800">
                 <label className="block text-slate-800 font-bold mb-1.5 text-[11px] whitespace-nowrap">
                   Ngồi lâu (giây)
                 </label>
                 <input
                   type="number"
+                  min={0}
                   value={local.longSittingSec ?? ''}
                   onChange={e =>
                     setLocal({ ...local, longSittingSec: e.target.value === '' ? ('' as any) : Number(e.target.value) })
@@ -643,6 +664,7 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
                 </label>
                 <input
                   type="number"
+                  min={0}
                   value={local.standingTargetSec ?? ''}
                   onChange={e =>
                     setLocal({
@@ -664,6 +686,7 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
                 </label>
                 <input
                   type="number"
+                  min={0}
                   value={local.standingResetSec ?? ''}
                   onChange={e =>
                     setLocal({
@@ -678,10 +701,35 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
                   {local.standingResetSec ?? 300}s để xóa ngồi
                 </span>
               </div>
+
+              <div className="flex flex-col justify-between p-2.5 rounded-xl bg-[#FDE68A]/45 border-[1.5px] border-slate-800">
+                <label className="flex items-center gap-1 text-slate-900 font-bold mb-1.5 text-[11px] whitespace-nowrap">
+                  <Clock className="w-3 h-3 text-amber-800 shrink-0" />
+                  <span>Nhắc đứng lại (giây)</span>
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={local.standReminderRepeatSec ?? 300}
+                  onChange={e =>
+                    setLocal({
+                      ...local,
+                      standReminderRepeatSec: e.target.value === '' ? ('' as any) : Math.max(0, Math.round(Number(e.target.value))),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 rounded-lg bg-white border-[1.5px] border-slate-800 text-slate-900 font-mono font-bold text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 transition"
+                  placeholder="300"
+                />
+                <span className="text-[10px] text-amber-900 font-bold mt-1.5 block whitespace-nowrap">
+                  {Number(local.standReminderRepeatSec ?? 300) === 0
+                    ? '0s = Tắt nhắc lặp lại'
+                    : `${formatDurationHint(local.standReminderRepeatSec ?? 300)} / lần nhắc`}
+                </span>
+              </div>
             </div>
 
             <p className="text-[11px] text-slate-600 leading-relaxed">
-              * Khi đứng ít hơn số giây reset, chu kỳ ngồi chỉ tạm dừng. Đứng đủ thời gian mới reset bộ đếm ngồi liên tục về 0.
+              * Khi đứng ít hơn số giây reset, chu kỳ ngồi chỉ tạm dừng; đứng đủ thời gian reset mới xóa cảnh báo ngồi lâu. Nhắc đứng lại (mặc định 300s) là chu kỳ Pi 4 nhắc đứng lặp lại sau khi đã ngồi quá lâu; nhập <strong className="font-mono text-slate-800">0</strong> để tắt nhắc lặp (vẫn cảnh báo lần đầu khi đạt ngưỡng ngồi lâu).
             </p>
           </div>
 

@@ -83,7 +83,7 @@ describe('telemetryEvaluator seam', () => {
     expect(result.label).toBe('Sai tư thế lâu');
   });
 
-  it('transitions to Sedentary Sitting Warning (code 4) when continuous sitting > 60 min', () => {
+  it('keeps posture status 0 and triggers decoupled longSittingAlert when continuous sitting > 60 min', () => {
     const result = evaluateTelemetryState(
       { inZone: true, trackingActive: true, postureStatus: 0, bpm: 75, spo2: 98 },
       defaultThresholds,
@@ -91,9 +91,11 @@ describe('telemetryEvaluator seam', () => {
       0
     );
 
-    expect(result.normalizedStatus).toBe(4);
+    expect(result.normalizedStatus).toBe(0);
+    expect(result.longSittingAlert).toBe(true);
     expect(result.hasAlert).toBe(true);
-    expect(result.label).toBe('Ngồi quá lâu');
+    expect(result.label).toBe('Chuẩn');
+    expect(result.alertType).toBe('Ngồi quá lâu');
   });
 });
 

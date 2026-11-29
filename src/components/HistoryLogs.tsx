@@ -13,7 +13,8 @@ import {
   Database,
   FileText,
   UserCheck,
-  ShieldAlert
+  ShieldAlert,
+  Hourglass
 } from 'lucide-react';
 import { TelemetryLog, AuthUser, SupabaseConnectionConfig } from '../types';
 import { exportHealthReportToPDF } from '../services/pdfExportService';
@@ -24,6 +25,126 @@ import {
   disconnectSupabase, 
   reconnectSupabase 
 } from '../services/supabaseService';
+
+type PostureCategory = 'good' | 'standing' | 'bad' | 'presence' | 'legacy_unknown' | 'stranger' | 'unknown';
+
+interface AlertBadgeItem {
+  key: string;
+  label: string;
+  tone: 'rose' | 'amber' | 'indigo';
+}
+
+export function isRecordLongSitting(item: TelemetryLog): boolean {
+  const aType = (item.alertType || '').toLowerCase();
+  return Boolean(
+    item.longSittingAlert ||
+    item.postureStatus === 4 ||
+    aType.includes('ngồi quá lâu') ||
+    aType.includes('chu kỳ nghỉ')
+  );
+}
+
+export function getLogPostureDisplay(item: TelemetryLog): { label: string; category: PostureCategory } {
+  const pStatus = item.postureStatus;
+  const pLabel = (item.postureLabel || '').toLowerCase();
+  const aType = (item.alertType || '').toLowerCase();
+
+  if (pStatus === 4 || pLabel.includes('dữ liệu cũ')) {
+    return { label: 'Không xác định (dữ liệu cũ)', category: 'legacy_unknown' };
+  }
+  if (pStatus === 0 || pLabel === 'đúng' || pLabel.includes('tư thế đúng') || pLabel.includes('ngồi đúng')) {
+    return { label: 'Ngồi đúng', category: 'good' };
+  }
+  if ((pStatus === 5 || pLabel.includes('đứng')) && !pLabel.includes('không ngồi') && pStatus !== 2) {
+    return { label: 'Đứng', category: 'standing' };
+  }
+  if (pStatus === 3 || pLabel.includes('sai tư thế lâu')) {
+    return { label: 'Sai tư thế lâu', category: 'bad' };
+  }
+  if (pStatus === 1 || pLabel.includes('sai') || pLabel.includes('gù') || pLabel.includes('cúi')) {
+    return { label: 'Ngồi sai', category: 'bad' };
+  }
+  if (
+    pStatus === 2 ||
+    pLabel.includes('vắng') ||
+    pLabel.includes('ngoài vùng') ||
+    pLabel.includes('rời ghế') ||
+    pLabel.includes('không ngồi')
+  ) {
+    return { label: 'Vắng', category: 'presence' };
+  }
+  if (
+    pLabel.includes('người lạ') ||
+    pLabel.includes('không khớp') ||
+    pLabel.includes('an ninh') ||
+    aType.includes('người lạ') ||
+    aType.includes('không khớp')
+  ) {
+    return { label: 'Chưa xác định', category: 'stranger' };
+  }
+  return { label: 'Chưa xác định', category: 'unknown' };
+}
+
+export function getLogAlertBadges(item: TelemetryLog): AlertBadgeItem[] {
+  const badges: AlertBadgeItem[] = [];
+  const seen = new Set<string>();
+
+  const pushBadge = (label: string, tone: AlertBadgeItem['tone']) => {
+    const clean = label.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) return;
+    seen.add(key);
+    badges.push({ key, label: clean, tone });
+  };
+
+  const pStatus = item.postureStatus;
+  const isLongSitting = isRecordLongSitting(item);
+  const aTypeRaw = (item.alertType || '').trim();
+  const aTypeLower = aTypeRaw.toLowerCase();
+
+  if (pStatus === 3 || aTypeLower.includes('sai tư thế lâu')) {
+    pushBadge('Sai tư thế lâu', 'rose');
+  } else if (pStatus === 1 || aTypeLower === 'sai tư thế') {
+    pushBadge('Sai tư thế', 'rose');
+  }
+
+  if (isLongSitting) {
+    if (pStatus === 5) {
+      pushBadge('Đang trong chu kỳ nghỉ', 'indigo');
+    } else {
+      pushBadge('Ngồi quá lâu', 'amber');
+    }
+  }
+
+  if (aTypeRaw) {
+    const parts = aTypeRaw.split(/[•|;]+/).map(s => s.trim()).filter(Boolean);
+    for (const part of parts) {
+      const lower = part.toLowerCase();
+      if (
+        lower === 'bình thường' ||
+        lower.includes('tư thế đúng') ||
+        lower === 'đúng' ||
+        lower === 'sai tư thế' ||
+        lower === 'sai tư thế lâu' ||
+        lower === 'ngồi quá lâu' ||
+        lower === 'đang trong chu kỳ nghỉ'
+      ) {
+        continue;
+      }
+      if (lower.includes('ngoài vùng') || lower.includes('nhắc') || lower.includes('ngồi lâu')) {
+        pushBadge(part, 'amber');
+      } else {
+        pushBadge(part, 'rose');
+      }
+    }
+  }
+
+  if (badges.length === 0 && item.hasAlert && !aTypeLower.includes('đúng') && aTypeLower !== 'bình thường') {
+    pushBadge(aTypeRaw || 'Cảnh báo', 'rose');
+  }
+
+  return badges;
+}
 
 interface HistoryLogsProps {
   history: TelemetryLog[];
@@ -160,37 +281,30 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
     });
   }, [userFilteredHistory]);
 
-  // Thống kê số lượng theo từng phân loại chuẩn xác, không bị đè chéo
+  // Thống kê số lượng theo từng phân loại chuẩn xác, không gộp nhầm mã cũ 4 vào vắng/sai
   const counts = useMemo(() => {
     let good = 0;
     let standing = 0;
     let bad = 0;
+    let longSitting = 0;
     let presence = 0;
     let stranger = 0;
 
     userFilteredHistory.forEach(item => {
-      const pStatus = item.postureStatus;
-      const label = (item.postureLabel || '').toLowerCase();
-      const aType = (item.alertType || '').toLowerCase();
+      const { category } = getLogPostureDisplay(item);
+      if (isRecordLongSitting(item)) {
+        longSitting++;
+      }
 
-      // 1. Đúng: postureStatus 0 hoặc nhãn 'đúng'
-      if (pStatus === 0 || label === 'đúng' || label.includes('tư thế đúng')) {
+      if (category === 'good') {
         good++;
-      } 
-      // 2. Đứng: postureStatus === 5 hoặc nhãn 'tư thế đứng' (và KHÔNG phải vắng mặt / không ngồi)
-      else if ((pStatus === 5 || label.includes('tư thế đứng')) && !label.includes('không ngồi') && pStatus !== 2) {
+      } else if (category === 'standing') {
         standing++;
-      } 
-      // 3. Sai tư thế: postureStatus 1 hoặc 3
-      else if (pStatus === 1 || pStatus === 3 || label.includes('sai') || label.includes('gù')) {
+      } else if (category === 'bad') {
         bad++;
-      } 
-      // 4. Vắng mặt / Rời ghế / Quay lại bàn làm việc
-      else if (pStatus === 2 || pStatus === 4 || label.includes('vắng') || label.includes('ngoài vùng') || label.includes('rời ghế') || label.includes('quay lại') || label.includes('không ngồi')) {
+      } else if (category === 'presence') {
         presence++;
-      } 
-      // 5. Cảnh báo người lạ / xác thực thất bại
-      else if (pStatus === -1 || label.includes('người lạ') || label.includes('không khớp') || aType.includes('người lạ') || aType.includes('không khớp')) {
+      } else if (category === 'stranger') {
         stranger++;
       }
     });
@@ -200,6 +314,7 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
       good,
       standing,
       bad,
+      longSitting,
       presence,
       stranger
     };
@@ -211,6 +326,8 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
       const dateStr = normalizeDateFormatted(item.dateFormatted || item.timestamp) || '';
       const timeStr = item.timeFormatted || '';
       const dateTimeStr = item.dateTimeFormatted || `${dateStr} ${timeStr}`;
+      const postureInfo = getLogPostureDisplay(item);
+      const alertLabels = getLogAlertBadges(item).map(b => b.label).join(' ');
 
       const matchesSearch =
         !term ||
@@ -218,6 +335,8 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
         timeStr.toLowerCase().includes(term) ||
         dateTimeStr.toLowerCase().includes(term) ||
         item.postureLabel.toLowerCase().includes(term) ||
+        postureInfo.label.toLowerCase().includes(term) ||
+        alertLabels.toLowerCase().includes(term) ||
         (item.userName && item.userName.toLowerCase().includes(term)) ||
         (item.userEmail && item.userEmail.toLowerCase().includes(term)) ||
         String(item.bpm).includes(term) ||
@@ -229,64 +348,62 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
         return false;
       }
 
-      const label = (item.postureLabel || '').toLowerCase();
-      const aType = (item.alertType || '').toLowerCase();
-
       if (filterPosture === 'all') return true;
-      if (filterPosture === 'good') {
-        return item.postureStatus === 0 || label === 'đúng' || label.includes('tư thế đúng');
-      }
-      if (filterPosture === 'standing') {
-        return (item.postureStatus === 5 || label.includes('tư thế đứng')) && !label.includes('không ngồi') && item.postureStatus !== 2;
-      }
-      if (filterPosture === 'bad') {
-        return item.postureStatus === 1 || item.postureStatus === 3 || label.includes('sai') || label.includes('gù');
-      }
-      if (filterPosture === 'presence') {
-        return (
-          item.postureStatus === 2 || 
-          item.postureStatus === 4 ||
-          label.includes('vắng') || 
-          label.includes('ngoài vùng') || 
-          label.includes('rời ghế') || 
-          label.includes('quay lại') ||
-          label.includes('không ngồi')
-        );
-      }
-      if (filterPosture === 'stranger') {
-        return (
-          item.postureStatus === -1 && (
-            aType.includes('khuôn mặt') ||
-            aType.includes('người lạ') ||
-            aType.includes('an ninh') ||
-            label.includes('người lạ') ||
-            label.includes('khuôn mặt') ||
-            label.includes('không khớp')
-          )
-        );
-      }
+      if (filterPosture === 'good') return postureInfo.category === 'good';
+      if (filterPosture === 'standing') return postureInfo.category === 'standing';
+      if (filterPosture === 'bad') return postureInfo.category === 'bad';
+      if (filterPosture === 'long_sitting') return isRecordLongSitting(item);
+      if (filterPosture === 'presence') return postureInfo.category === 'presence';
+      if (filterPosture === 'stranger') return postureInfo.category === 'stranger';
       return true;
     });
   }, [userFilteredHistory, searchTerm, filterPosture, filterDate]);
 
   const handleExportCSV = () => {
-    if (userFilteredHistory.length === 0) return;
+    const exportLogs = filteredLogs.length > 0 ? filteredLogs : userFilteredHistory;
+    if (exportLogs.length === 0) return;
 
-    const headers = ['Mã bản ghi', 'Tài khoản', 'Ngày ghi', 'Giờ ghi', 'Thời gian chuẩn (ISO)', 'Nhịp tim (BPM)', 'Nồng độ oxy (SpO2 %)', 'Mã tư thế', 'Tên tư thế', 'Trong vùng quan sát', 'Có cảnh báo', 'Loại cảnh báo'];
-    const rows = userFilteredHistory.map(item => [
-      `"${item.id}"`,
-      `"${item.userName || item.userEmail || ''}"`,
-      `"${item.dateFormatted || ''}"`,
-      `"${item.timeFormatted}"`,
-      `"${item.timestamp}"`,
-      item.bpm,
-      item.spo2,
-      item.postureStatus,
-      `"${item.postureLabel}"`,
-      item.trackingActive ? 'Có' : 'Không',
-      item.hasAlert ? 'Có' : 'Không',
-      `"${item.alertType || ''}"`,
-    ]);
+    const headers = [
+      'Mã bản ghi',
+      'Tài khoản',
+      'Ngày ghi',
+      'Giờ ghi',
+      'Thời gian chuẩn (ISO)',
+      'Nhịp tim (BPM)',
+      'Nồng độ oxy (SpO2 %)',
+      'Mã tư thế',
+      'Tên tư thế',
+      'Cảnh báo ngồi quá lâu',
+      'Thời gian ngồi liên tục (s)',
+      'Trong vùng quan sát',
+      'Có cảnh báo',
+      'Loại cảnh báo'
+    ];
+    const rows = exportLogs.map(item => {
+      const postureInfo = getLogPostureDisplay(item);
+      const isLongSitting = isRecordLongSitting(item);
+      const longSittingLabel = isLongSitting
+        ? (item.postureStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu')
+        : 'Không';
+      const alertBadgesText = getLogAlertBadges(item).map(b => b.label).join(' • ');
+
+      return [
+        `"${item.id}"`,
+        `"${item.userName || item.userEmail || ''}"`,
+        `"${item.dateFormatted || ''}"`,
+        `"${item.timeFormatted}"`,
+        `"${item.timestamp}"`,
+        item.bpm,
+        item.spo2,
+        item.postureStatus,
+        `"${postureInfo.label}"`,
+        `"${longSittingLabel}"`,
+        item.continuousSittingSeconds ?? '',
+        item.trackingActive ? 'Có' : 'Không',
+        (item.hasAlert || isLongSitting) ? 'Có' : 'Không',
+        `"${alertBadgesText || (isLongSitting ? longSittingLabel : 'Bình thường')}"`,
+      ];
+    });
 
     const csvContent = '\uFEFF' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -302,7 +419,8 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
   };
 
   const handleExportPDF = () => {
-    if (userFilteredHistory.length === 0) return;
+    const exportLogs = filteredLogs.length > 0 ? filteredLogs : userFilteredHistory;
+    if (exportLogs.length === 0) return;
     let targetUser = currentUser || getCurrentUser();
     if (selectedAccountFilter !== 'all') {
       const found = distinctAccounts.find(a => a.id === selectedAccountFilter);
@@ -318,7 +436,7 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
     }
     exportHealthReportToPDF({
       currentUser: targetUser,
-      historyLogs: userFilteredHistory,
+      historyLogs: exportLogs,
     });
   };
 
@@ -539,14 +657,25 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
             ⚠ Sai/Gù ({counts.bad})
           </button>
           <button
-            onClick={() => setFilterPosture('presence')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer transition ${
-              filterPosture === 'presence' 
+            onClick={() => setFilterPosture('long_sitting')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer transition flex items-center gap-1 ${
+              filterPosture === 'long_sitting' 
                 ? 'bg-amber-600 text-white border-[1.5px] border-slate-900 shadow-[0_2px_0_#0F172A]' 
                 : 'bg-[#FDE68A] text-slate-900 border-[1.5px] border-slate-800 hover:bg-[#fcd964]'
             }`}
           >
-            ⏳ Vắng / Quay lại ({counts.presence})
+            <Hourglass className="w-3.5 h-3.5" />
+            <span>Ngồi quá lâu ({counts.longSitting})</span>
+          </button>
+          <button
+            onClick={() => setFilterPosture('presence')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer transition ${
+              filterPosture === 'presence' 
+                ? 'bg-slate-700 text-white border-[1.5px] border-slate-900 shadow-[0_2px_0_#0F172A]' 
+                : 'bg-slate-100 text-slate-900 border-[1.5px] border-slate-800 hover:bg-slate-200'
+            }`}
+          >
+            Vắng ({counts.presence})
           </button>
           <button
             onClick={() => setFilterPosture('stranger')}
@@ -589,43 +718,28 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredLogs.map((item, idx) => {
-                    const pStatus = item.postureStatus;
-                    const pLabel = (item.postureLabel || '').toLowerCase();
-                    const aType = (item.alertType || '').toLowerCase();
+                    const { label: displayPostureLabel, category } = getLogPostureDisplay(item);
+                    const alertBadges = getLogAlertBadges(item);
 
-                    const isGood = pStatus === 0 || pLabel === 'đúng' || pLabel.includes('tư thế đúng');
-                    const isStanding = !isGood && (pStatus === 5 || (pLabel.includes('đứng') && !pLabel.includes('không ngồi')));
-                    const isBad = !isGood && !isStanding && (pStatus === 1 || pStatus === 3 || pLabel.includes('sai') || pLabel.includes('gù'));
-                    const isReturn = pLabel.includes('quay lại');
-                    const isAbsent = !isGood && !isStanding && (pStatus === 2 || pStatus === 4 || pLabel.includes('vắng') || pLabel.includes('ngoài vùng') || pLabel.includes('rời ghế') || pLabel.includes('không ngồi'));
-                    const isStrangerEvent = !isGood && !isStanding && !isBad && (
-                      pStatus === -1 ||
-                      pLabel.includes('người lạ') ||
-                      pLabel.includes('không khớp') ||
-                      pLabel.includes('an ninh') ||
-                      aType.includes('người lạ') ||
-                      aType.includes('không khớp')
-                    );
-
-                    let postureBadgeClass = 'bg-slate-100 text-slate-700 border-slate-200';
+                    let postureBadgeClass = 'bg-slate-100 text-slate-700 border-slate-200 font-bold';
                     let postureIcon = null;
 
-                    if (isGood) {
+                    if (category === 'good') {
                       postureBadgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200 font-bold';
                       postureIcon = <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />;
-                    } else if (isStanding) {
+                    } else if (category === 'standing') {
                       postureBadgeClass = 'bg-indigo-50 text-indigo-700 border-indigo-200 font-bold';
                       postureIcon = <span className="text-[10px]">🚶</span>;
-                    } else if (isBad) {
+                    } else if (category === 'bad') {
                       postureBadgeClass = 'bg-rose-50 text-rose-700 border-rose-200 font-bold';
                       postureIcon = <AlertCircle className="w-3 h-3 text-rose-600 shrink-0" />;
-                    } else if (isReturn) {
-                      postureBadgeClass = 'bg-teal-50 text-teal-800 border-teal-200 font-bold';
-                      postureIcon = <CheckCircle2 className="w-3 h-3 text-teal-600 shrink-0" />;
-                    } else if (isAbsent) {
+                    } else if (category === 'presence') {
                       postureBadgeClass = 'bg-amber-50 text-amber-800 border-amber-200 font-bold';
                       postureIcon = <span className="text-[10px]">⏳</span>;
-                    } else if (isStrangerEvent) {
+                    } else if (category === 'legacy_unknown') {
+                      postureBadgeClass = 'bg-slate-100 text-slate-700 border-slate-300 font-bold';
+                      postureIcon = <Clock className="w-3 h-3 text-slate-500 shrink-0" />;
+                    } else if (category === 'stranger') {
                       postureBadgeClass = 'bg-rose-100 text-rose-800 border-rose-300 font-bold';
                       postureIcon = <ShieldAlert className="w-3 h-3 text-rose-600 shrink-0" />;
                     }
@@ -665,7 +779,7 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
                         <td className="px-4 py-2.5 whitespace-nowrap">
                           <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border whitespace-nowrap ${postureBadgeClass}`}>
                             {postureIcon}
-                            <span>{item.postureLabel}</span>
+                            <span>{displayPostureLabel}</span>
                           </span>
                         </td>
                         <td className="px-4 py-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">
@@ -680,31 +794,37 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
                           }`}></span>
                           <span className="text-slate-600">{item.trackingActive ? 'Trong vùng' : 'Vắng'}</span>
                         </td>
-                        <td className="px-4 py-2.5 whitespace-nowrap">
-                          {(() => {
-                            const hasRealAlert = Boolean(
-                              item.hasAlert && 
-                              item.alertType && 
-                              !item.alertType.toLowerCase().includes('đúng') &&
-                              item.alertType !== 'Sai tư thế'
-                            );
-
-                            if (hasRealAlert) {
-                              return (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md whitespace-nowrap">
-                                  <AlertCircle className="w-3 h-3 text-rose-600 shrink-0" />
-                                  {item.alertType}
-                                </span>
-                              );
-                            }
-
-                            return (
-                              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-medium whitespace-nowrap">
-                                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                                Bình thường
-                              </span>
-                            );
-                          })()}
+                        <td className="px-4 py-2.5">
+                          {alertBadges.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {alertBadges.map(badge => {
+                                const badgeStyle =
+                                  badge.tone === 'amber'
+                                    ? 'text-amber-800 bg-amber-50 border-amber-200'
+                                    : badge.tone === 'indigo'
+                                    ? 'text-indigo-800 bg-indigo-50 border-indigo-200'
+                                    : 'text-rose-700 bg-rose-50 border-rose-200';
+                                return (
+                                  <span
+                                    key={badge.key}
+                                    className={`inline-flex items-center gap-1 text-[11px] font-bold border px-2 py-0.5 rounded-md whitespace-nowrap ${badgeStyle}`}
+                                  >
+                                    {badge.tone === 'amber' || badge.tone === 'indigo' ? (
+                                      <Hourglass className="w-3 h-3 shrink-0" />
+                                    ) : (
+                                      <AlertCircle className="w-3 h-3 text-rose-600 shrink-0" />
+                                    )}
+                                    <span>{badge.label}</span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-medium whitespace-nowrap">
+                              <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                              <span>Bình thường</span>
+                            </span>
+                          )}
                         </td>
 
                         {/* RESTORED ROW-LEVEL DELETE BUTTON */}
@@ -749,43 +869,28 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
             {/* Mobile Card Feed View (Zero horizontal scroll, perfectly balanced) */}
             <div className="block sm:hidden divide-y divide-slate-100 p-2 space-y-2 max-h-[400px] overflow-y-auto">
               {filteredLogs.map(item => {
-                const pStatus = item.postureStatus;
-                const pLabel = (item.postureLabel || '').toLowerCase();
-                const aType = (item.alertType || '').toLowerCase();
+                const { label: displayPostureLabel, category } = getLogPostureDisplay(item);
+                const alertBadges = getLogAlertBadges(item);
 
-                const isGood = pStatus === 0 || pLabel === 'đúng' || pLabel.includes('tư thế đúng');
-                const isStanding = !isGood && (pStatus === 5 || (pLabel.includes('đứng') && !pLabel.includes('không ngồi')));
-                const isBad = !isGood && !isStanding && (pStatus === 1 || pStatus === 3 || pLabel.includes('sai') || pLabel.includes('gù'));
-                const isReturn = pLabel.includes('quay lại');
-                const isAbsent = !isGood && !isStanding && (pStatus === 2 || pStatus === 4 || pLabel.includes('vắng') || pLabel.includes('ngoài vùng') || pLabel.includes('rời ghế') || pLabel.includes('không ngồi'));
-                const isStrangerEvent = !isGood && !isStanding && !isBad && (
-                  pStatus === -1 ||
-                  pLabel.includes('người lạ') ||
-                  pLabel.includes('không khớp') ||
-                  pLabel.includes('an ninh') ||
-                  aType.includes('người lạ') ||
-                  aType.includes('không khớp')
-                );
-
-                let postureBadgeClass = 'bg-slate-100 text-slate-700 border-slate-200';
+                let postureBadgeClass = 'bg-slate-100 text-slate-700 border-slate-200 font-bold';
                 let postureIcon = null;
 
-                if (isGood) {
+                if (category === 'good') {
                   postureBadgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200 font-bold';
                   postureIcon = <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />;
-                } else if (isStanding) {
+                } else if (category === 'standing') {
                   postureBadgeClass = 'bg-indigo-50 text-indigo-700 border-indigo-200 font-bold';
                   postureIcon = <span className="text-[10px]">🚶</span>;
-                } else if (isBad) {
+                } else if (category === 'bad') {
                   postureBadgeClass = 'bg-rose-50 text-rose-700 border-rose-200 font-bold';
                   postureIcon = <AlertCircle className="w-3 h-3 text-rose-600 shrink-0" />;
-                } else if (isReturn) {
-                  postureBadgeClass = 'bg-teal-50 text-teal-800 border-teal-200 font-bold';
-                  postureIcon = <CheckCircle2 className="w-3 h-3 text-teal-600 shrink-0" />;
-                } else if (isAbsent) {
+                } else if (category === 'presence') {
                   postureBadgeClass = 'bg-amber-50 text-amber-800 border-amber-200 font-bold';
                   postureIcon = <span className="text-[10px]">⏳</span>;
-                } else if (isStrangerEvent) {
+                } else if (category === 'legacy_unknown') {
+                  postureBadgeClass = 'bg-slate-100 text-slate-700 border-slate-300 font-bold';
+                  postureIcon = <Clock className="w-3 h-3 text-slate-500 shrink-0" />;
+                } else if (category === 'stranger') {
                   postureBadgeClass = 'bg-rose-100 text-rose-800 border-rose-300 font-bold';
                   postureIcon = <ShieldAlert className="w-3 h-3 text-rose-600 shrink-0" />;
                 }
@@ -815,7 +920,7 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
                       <div className="flex items-center gap-1.5">
                         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border whitespace-nowrap shrink-0 ${postureBadgeClass}`}>
                           {postureIcon}
-                          <span>{item.postureLabel}</span>
+                          <span>{displayPostureLabel}</span>
                         </span>
                         {/* Mobile Delete Button */}
                         {onDeleteSingleLog && (
@@ -852,32 +957,38 @@ export const HistoryLogs: React.FC<HistoryLogsProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between pt-1 text-xs">
-                      <span className="text-slate-500 text-[11px]">Cảnh báo:</span>
-                      {(() => {
-                        const hasRealAlert = Boolean(
-                          item.hasAlert && 
-                          item.alertType && 
-                          !item.alertType.toLowerCase().includes('đúng') &&
-                          item.alertType !== 'Sai tư thế'
-                        );
-
-                        if (hasRealAlert) {
-                          return (
-                            <span className="inline-flex items-center gap-1 font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md text-[11px] whitespace-nowrap">
-                              <AlertCircle className="w-3 h-3 text-rose-600 shrink-0" />
-                              <span>{item.alertType}</span>
-                            </span>
-                          );
-                        }
-
-                        return (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-medium text-[11px] whitespace-nowrap">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                            <span>Bình thường</span>
-                          </span>
-                        );
-                      })()}
+                    <div className="flex items-start justify-between gap-2 pt-1 text-xs">
+                      <span className="text-slate-500 text-[11px] shrink-0 pt-0.5">Cảnh báo:</span>
+                      {alertBadges.length > 0 ? (
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          {alertBadges.map(badge => {
+                            const badgeStyle =
+                              badge.tone === 'amber'
+                                ? 'text-amber-800 bg-amber-50 border-amber-200'
+                                : badge.tone === 'indigo'
+                                ? 'text-indigo-800 bg-indigo-50 border-indigo-200'
+                                : 'text-rose-700 bg-rose-50 border-rose-200';
+                            return (
+                              <span
+                                key={badge.key}
+                                className={`inline-flex items-center gap-1 font-bold border px-2 py-0.5 rounded-md text-[11px] whitespace-nowrap ${badgeStyle}`}
+                              >
+                                {badge.tone === 'amber' || badge.tone === 'indigo' ? (
+                                  <Hourglass className="w-3 h-3 shrink-0" />
+                                ) : (
+                                  <AlertCircle className="w-3 h-3 text-rose-600 shrink-0" />
+                                )}
+                                <span>{badge.label}</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-emerald-700 font-medium text-[11px] whitespace-nowrap">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                          <span>Bình thường</span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 );

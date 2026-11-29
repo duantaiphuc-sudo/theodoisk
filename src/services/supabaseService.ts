@@ -288,7 +288,7 @@ export async function insertTelemetryToSupabase(
   const parsedTs = rawTs ? Date.parse(rawTs) : NaN;
   const createdAt = !isNaN(parsedTs) ? new Date(parsedTs).toISOString() : new Date().toISOString();
 
-  const row = {
+  const row: Record<string, any> = {
     created_at: createdAt,
     user_id: user?.id || (telemetry as TelemetryLog).userId || 'guest',
     user_email: user?.email || (telemetry as TelemetryLog).userEmail || '',
@@ -301,8 +301,14 @@ export async function insertTelemetryToSupabase(
     tracking_active: Boolean(telemetry.trackingActive ?? true),
     has_alert: Boolean(telemetry.hasAlert),
     alert_type: (telemetry as TelemetryLog).alertType || null,
+    long_sitting_alert: Boolean((telemetry as TelemetryLog).longSittingAlert),
     device: user?.deviceId || user?.device || (telemetry as any).source || (telemetry as any).device || 'pi4_node',
   };
+
+  const continuousSec = (telemetry as TelemetryLog).continuousSittingSeconds;
+  if (typeof continuousSec === 'number' && !isNaN(continuousSec)) {
+    row.continuous_sitting_seconds = Math.max(0, Math.round(continuousSec));
+  }
 
   try {
     const token = await getAuthToken();
@@ -331,9 +337,18 @@ export async function insertTelemetryToSupabase(
   const client = getSupabaseClient(cfg);
   if (client) {
     try {
-      const { error } = await client.from(cfg.tableName || 'telemetry_logs').insert([row]);
+      const tableName = cfg.tableName || 'telemetry_logs';
+      const { error } = await client.from(tableName).insert([row]);
       if (!error) return true;
-      console.warn('Lỗi direct insert Supabase:', error.message);
+      const errMsg = String(error.message || '').toLowerCase();
+      if (errMsg.includes('column') || errMsg.includes('does not exist') || errMsg.includes('schema cache')) {
+        const { long_sitting_alert: _lsa, continuous_sitting_seconds: _css, ...legacyRow } = row;
+        const retry = await client.from(tableName).insert([legacyRow]);
+        if (!retry.error) return true;
+        console.warn('Lỗi direct insert Supabase (fallback):', retry.error.message);
+      } else {
+        console.warn('Lỗi direct insert Supabase:', error.message);
+      }
     } catch (e) {
       console.warn('Lỗi kết nối direct Supabase:', e);
     }
@@ -453,6 +468,52 @@ export function mapRawDataToTelemetryLogs(rawData: any[]): TelemetryLog[] {
     const year = validDate.getFullYear();
     const dateFormatted = `${day}/${month}/${year}`;
 
+    const pStatus = Number(row.posture_status ?? -1);
+    const alertTypeRaw = typeof row.alert_type === 'string' ? row.alert_type.trim() : '';
+    const alertTypeLower = alertTypeRaw.toLowerCase();
+    const rawLongSitting = row.long_sitting_alert ?? row.longSittingAlert;
+    const longSittingAlert =
+      rawLongSitting !== undefined && rawLongSitting !== null
+        ? Boolean(rawLongSitting)
+        : Boolean(
+            pStatus === 4 ||
+            alertTypeLower.includes('ngồi quá lâu') ||
+            alertTypeLower.includes('chu kỳ nghỉ')
+          );
+
+    const rawContinuous = row.continuous_sitting_seconds ?? row.continuousSittingSeconds;
+    const continuousSittingSeconds =
+      typeof rawContinuous === 'number' && !isNaN(rawContinuous)
+        ? Math.max(0, Math.round(rawContinuous))
+        : undefined;
+
+    const fallbackPostureLabel =
+      pStatus === 4
+        ? 'Không xác định (dữ liệu cũ)'
+        : pStatus === 0
+        ? 'Ngồi đúng'
+        : pStatus === 1
+        ? 'Ngồi sai'
+        : pStatus === 2
+        ? 'Vắng'
+        : pStatus === 3
+        ? 'Sai tư thế lâu'
+        : pStatus === 5
+        ? 'Đứng'
+        : 'Chưa xác định';
+
+    const derivedAlerts: string[] = [];
+    if (pStatus === 3) derivedAlerts.push('Sai tư thế lâu');
+    if (longSittingAlert) {
+      derivedAlerts.push(pStatus === 5 ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu');
+    }
+    if (Number(row.bpm) > 100) derivedAlerts.push('Nhịp tim nhanh');
+    else if (Number(row.bpm) > 0 && Number(row.bpm) < 50) derivedAlerts.push('Nhịp tim chậm');
+    if (Number(row.spo2) > 0 && Number(row.spo2) < 95) derivedAlerts.push('Thiếu oxy SpO₂');
+
+    const resolvedAlertType =
+      alertTypeRaw || (derivedAlerts.length > 0 ? derivedAlerts.join(' • ') : undefined);
+
     return {
       id: String(row.id || `supa-${validDate.getTime()}-${Math.random().toString(36).substr(2, 5)}`),
       timestamp: validDate.toISOString(),
@@ -461,20 +522,21 @@ export function mapRawDataToTelemetryLogs(rawData: any[]): TelemetryLog[] {
       dateTimeFormatted: `${dateFormatted} ${timeFormatted}`,
       bpm: Number(row.bpm) || 0,
       spo2: Number(row.spo2) || 0,
-      postureStatus: Number(row.posture_status ?? -1),
-      postureLabel: row.posture_label || 'Tư thế ĐÚNG',
+      postureStatus: pStatus,
+      postureLabel: row.posture_label || fallbackPostureLabel,
       trackingActive: Boolean(row.tracking_active ?? true),
+      inZone: row.in_zone !== undefined ? Boolean(row.in_zone) : true,
       hasAlert: Boolean(
-        row.has_alert || 
-        row.posture_status === 3 || 
+        row.has_alert ||
+        longSittingAlert ||
+        pStatus === 3 ||
+        pStatus === 4 ||
         (Number(row.bpm) > 0 && (Number(row.bpm) > 100 || Number(row.bpm) < 50)) ||
         (Number(row.spo2) > 0 && Number(row.spo2) < 95)
       ),
-      alertType: row.alert_type || (
-        row.posture_status === 3 
-          ? 'Sai tư thế lâu (>2 phút)' 
-          : (Number(row.bpm) > 100 ? 'Nhịp tim nhanh' : Number(row.bpm) > 0 && Number(row.bpm) < 50 ? 'Nhịp tim chậm' : Number(row.spo2) > 0 && Number(row.spo2) < 95 ? 'Thiếu oxy SpO₂' : undefined)
-      ),
+      longSittingAlert,
+      continuousSittingSeconds,
+      alertType: resolvedAlertType,
       userId: row.user_id,
       userEmail: row.user_email,
       userName: row.user_name,
@@ -483,16 +545,19 @@ export function mapRawDataToTelemetryLogs(rawData: any[]): TelemetryLog[] {
   });
 }
 
-function calculateStats(logs: TelemetryLog[]) {
+export function calculateStats(logs: TelemetryLog[]) {
   const validBpm = logs.filter(l => l.bpm > 0);
   const validSpo2 = logs.filter(l => l.spo2 > 0);
   const avgBpm = validBpm.length > 0 ? Math.round(validBpm.reduce((acc, l) => acc + l.bpm, 0) / validBpm.length) : 0;
   const avgSpo2 = validSpo2.length > 0 ? Number((validSpo2.reduce((acc, l) => acc + l.spo2, 0) / validSpo2.length).toFixed(1)) : 0;
   const good = logs.filter(l => l.postureStatus === 0).length;
-  const goodPostureRatio = logs.length > 0 ? Math.round((good / logs.length) * 100) : 0;
-  const sitting = logs.filter(l => l.postureStatus === 0 || l.postureStatus === 4).length;
-  const standing = logs.filter(l => l.postureStatus === 5).length;
   const incorrect = logs.filter(l => l.postureStatus === 1 || l.postureStatus === 3).length;
+  const standing = logs.filter(l => l.postureStatus === 5).length;
+  // Loại bỏ mã legacy 4, mã vắng 2 và mã chưa xác định -1 khỏi mẫu số tỷ lệ tư thế ngồi đúng/sai
+  const evaluableSitting = good + incorrect;
+  const goodPostureRatio = evaluableSitting > 0 ? Math.round((good / evaluableSitting) * 100) : (standing > 0 ? 100 : 0);
+  const sitting = evaluableSitting;
+  const longSittingCount = logs.filter(l => Boolean(l.longSittingAlert || l.postureStatus === 4)).length;
 
   return {
     avgBpm,
@@ -502,6 +567,7 @@ function calculateStats(logs: TelemetryLog[]) {
     sittingCount: sitting,
     standingCount: standing,
     incorrectCount: incorrect,
+    longSittingCount,
   };
 }
 

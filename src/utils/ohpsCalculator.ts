@@ -123,10 +123,20 @@ export function calculateOHPSFromLogs(
   // Tách biệt hoàn toàn Ngồi và Đứng:
   // - Vắng mặt (status = 2 hoặc label 'vắng', 'rời ghế') bị loại bỏ
   // - Đứng (status = 5 hoặc label 'đứng', 'standing') là hoạt động đứng/giải lao, KHÔNG tính vào tư thế ngồi chuẩn
+  // - Dữ liệu cũ mã 4 hoặc chưa xác thực -1 không có thông tin đúng/sai, loại khỏi mẫu số tư thế ngồi
   const sittingLogs = logs.filter(l => {
-    if (l.posture_status === 2 || l.posture_status === 5) return false;
+    if (l.posture_status === 2 || l.posture_status === 5 || l.posture_status === 4 || l.posture_status === -1) return false;
     const label = (l.posture_label || '').toLowerCase();
-    if (label.includes('vắng') || label.includes('ngoài vùng') || label.includes('rời ghế') || label.includes('đứng') || label.includes('standing')) {
+    if (
+      label.includes('vắng') ||
+      label.includes('ngoài vùng') ||
+      label.includes('rời ghế') ||
+      label.includes('đứng') ||
+      label.includes('standing') ||
+      label.includes('dữ liệu cũ') ||
+      label.includes('không xác định') ||
+      label.includes('chưa xác định')
+    ) {
       return false;
     }
     return true;

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Clock, Armchair, Footprints, AlertTriangle, Flame, RotateCcw, UserMinus, CheckCircle2 } from 'lucide-react';
 import { TimeCalculations, AlertThresholds } from '../types';
 
@@ -7,19 +7,64 @@ interface TimeCountersProps {
   thresholds: AlertThresholds;
   onResetTimers: () => void;
   hasData?: boolean;
+  longSittingAlert?: boolean;
+  postureStatus?: number;
+  nextStandReminderAt?: string | number | null;
+  nextStandReminderInSec?: number | null;
 }
 
-export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, thresholds, onResetTimers, hasData = true }) => {
-  const { 
-    sittingSeconds, 
-    standingSeconds = 0, 
-    movingSeconds, 
-    badPostureSeconds, 
+export const TimeCounters: React.FC<TimeCountersProps> = ({
+  timeStats,
+  thresholds,
+  onResetTimers,
+  hasData = true,
+  longSittingAlert = false,
+  postureStatus,
+  nextStandReminderAt,
+  nextStandReminderInSec,
+}) => {
+  const {
+    sittingSeconds,
+    standingSeconds = 0,
+    movingSeconds,
+    badPostureSeconds,
     continuousSittingSeconds,
-    continuousStandingSeconds = 0
+    continuousStandingSeconds = 0,
   } = timeStats;
 
-  const standingTargetSec = thresholds.standingTargetSec || 300; // Mặc định 5 phút = 300s
+  const standingTargetSec = thresholds.standingTargetSec || 300;
+  const standingResetSec = thresholds.standingResetSec ?? standingTargetSec;
+  const standReminderRepeatSec = Math.max(0, Number(thresholds.standReminderRepeatSec ?? 300));
+  const isRepeatReminderEnabled = standReminderRepeatSec > 0;
+  const isStandingNow = postureStatus === 5 || continuousStandingSeconds > 0;
+  const isLongSittingActive = Boolean(longSittingAlert) || continuousSittingSeconds >= thresholds.longSittingSec;
+
+  const effectiveNextReminderAt = nextStandReminderAt ?? timeStats.nextStandReminderAt ?? null;
+  const effectiveNextReminderInSec = nextStandReminderInSec ?? timeStats.nextStandReminderInSec ?? null;
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isRepeatReminderEnabled || !isLongSittingActive || effectiveNextReminderAt === null || effectiveNextReminderAt === undefined) {
+      return;
+    }
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isRepeatReminderEnabled, isLongSittingActive, effectiveNextReminderAt]);
+
+  let piCountdownSeconds: number | null = null;
+  if (isRepeatReminderEnabled && isLongSittingActive) {
+    if (effectiveNextReminderAt !== null && effectiveNextReminderAt !== undefined) {
+      const targetMs =
+        typeof effectiveNextReminderAt === 'number'
+          ? (effectiveNextReminderAt > 1e11 ? effectiveNextReminderAt : effectiveNextReminderAt * 1000)
+          : Date.parse(String(effectiveNextReminderAt));
+      if (!isNaN(targetMs)) {
+        piCountdownSeconds = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+      }
+    } else if (typeof effectiveNextReminderInSec === 'number' && Number.isFinite(effectiveNextReminderInSec)) {
+      piCountdownSeconds = Math.max(0, Math.floor(effectiveNextReminderInSec));
+    }
+  }
 
   const formatHMS = (seconds: number) => {
     const s = Math.max(0, Math.floor(seconds));
@@ -37,9 +82,9 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
   };
 
   // Percentages for threshold progress
-  const badPosturePercent = Math.min(100, Math.round((badPostureSeconds / thresholds.incorrectPostureSec) * 100));
-  const continuousSittingPercent = Math.min(100, Math.round((continuousSittingSeconds / thresholds.longSittingSec) * 100));
-  const standingProgressPercent = Math.min(100, Math.round((continuousStandingSeconds / standingTargetSec) * 100));
+  const badPosturePercent = Math.min(100, Math.round((badPostureSeconds / Math.max(1, thresholds.incorrectPostureSec)) * 100));
+  const continuousSittingPercent = Math.min(100, Math.round((continuousSittingSeconds / Math.max(1, thresholds.longSittingSec)) * 100));
+  const standingProgressPercent = Math.min(100, Math.round((continuousStandingSeconds / Math.max(1, standingTargetSec)) * 100));
   const isStandingGoalReached = continuousStandingSeconds >= standingTargetSec;
 
   return (
@@ -96,7 +141,7 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
                 <span className="truncate">Thời Gian Đứng</span>
               </span>
               {continuousStandingSeconds > 0 && (
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold">
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold whitespace-nowrap">
                   ĐANG ĐỨNG
                 </span>
               )}
@@ -106,7 +151,7 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
             </div>
           </div>
           <div className="text-[10px] sm:text-[11px] text-slate-500 mt-2 truncate">
-            {continuousStandingSeconds > 0 
+            {continuousStandingSeconds > 0
               ? `Liên tục: ${formatMS(continuousStandingSeconds)} / ${Math.floor(standingTargetSec / 60)}p`
               : 'Sit-Stand công thái học'}
           </div>
@@ -165,7 +210,7 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
 
         {/* 5. Thời gian ngồi liên tục */}
         <div className={`p-3.5 sm:p-4 rounded-xl border transition flex flex-col justify-between col-span-2 sm:col-span-1 ${
-          continuousSittingSeconds >= thresholds.longSittingSec ? 'bg-[#FDE68A]/70 border-2 border-slate-800' : 'glass-subcard'
+          isLongSittingActive ? 'bg-[#FDE68A]/70 border-2 border-slate-800' : 'glass-subcard'
         }`}>
           <div>
             <div className="flex items-center justify-between text-xs text-slate-500 mb-1.5">
@@ -185,49 +230,57 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
             <div className="tactile-progress-track">
               <div
                 className={`h-full transition-all duration-300 rounded-full ${
-                  continuousSittingPercent >= 100 ? 'bg-amber-600 animate-pulse' : 'bg-amber-500'
+                  isLongSittingActive || continuousSittingPercent >= 100 ? 'bg-amber-600 animate-pulse' : 'bg-amber-500'
                 }`}
-                style={{ width: `${continuousSittingPercent}%` }}
+                style={{ width: `${isLongSittingActive ? 100 : continuousSittingPercent}%` }}
               ></div>
             </div>
             <div className="text-[10px] sm:text-[11px] text-amber-800 font-bold mt-1 truncate">
-              {continuousSittingSeconds >= thresholds.longSittingSec ? '🕒 Khuyên đứng dậy ngay' : 'Đếm liên tục'}
+              {isLongSittingActive
+                ? isStandingNow
+                  ? 'Đang trong chu kỳ nghỉ'
+                  : '🕒 Ngồi quá lâu — hãy đứng dậy'
+                : 'Đếm liên tục'}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Sit-to-Stand Cycle Live Status Card (Synchronized with Glassmorphism) */}
+      {/* Sit-to-Stand Cycle Live Status Card */}
       <div className={`mt-3.5 p-3.5 rounded-xl border transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-        continuousStandingSeconds > 0
-          ? isStandingGoalReached
+        continuousStandingSeconds > 0 || postureStatus === 5
+          ? isStandingGoalReached && !longSittingAlert
             ? 'bg-emerald-50/80 border-emerald-300 text-emerald-900 shadow-xs'
             : 'bg-indigo-50/70 border-indigo-200 text-slate-900'
-          : continuousSittingSeconds >= thresholds.longSittingSec
-          ? 'bg-amber-50/80 border-amber-300 text-amber-900 animate-pulse'
+          : isLongSittingActive
+          ? 'bg-amber-50/80 border-amber-300 text-amber-900'
           : 'glass-subcard text-slate-800'
       }`}>
         <div className="flex items-center gap-3">
           <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
-            continuousStandingSeconds > 0
-              ? isStandingGoalReached
+            continuousStandingSeconds > 0 || postureStatus === 5
+              ? isStandingGoalReached && !longSittingAlert
                 ? 'bg-emerald-100 text-emerald-700 border-emerald-300'
                 : 'bg-indigo-100 text-indigo-700 border-indigo-200 shadow-2xs'
-              : continuousSittingSeconds >= thresholds.longSittingSec
+              : isLongSittingActive
               ? 'bg-amber-100 text-amber-700 border-amber-300'
               : 'glass-subcard text-slate-600 shadow-2xs'
           }`}>
-            {continuousStandingSeconds > 0 ? (
-              isStandingGoalReached ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> : <Footprints className="w-5 h-5 text-indigo-600" />
+            {continuousStandingSeconds > 0 || postureStatus === 5 ? (
+              isStandingGoalReached && !longSittingAlert ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> : <Footprints className="w-5 h-5 text-indigo-600" />
             ) : (
               <Clock className="w-5 h-5 text-sky-600" />
             )}
           </div>
           <div>
-            <div className="text-xs font-bold flex items-center gap-1.5">
+            <div className="text-xs font-bold flex items-center gap-1.5 flex-wrap">
               <span>Chu kỳ Đứng - Ngồi (Sit-Stand Cycle):</span>
-              {continuousStandingSeconds > 0 ? (
-                isStandingGoalReached ? (
+              {continuousStandingSeconds > 0 || postureStatus === 5 ? (
+                longSittingAlert ? (
+                  <span className="text-indigo-800 font-extrabold">
+                    ĐANG TRONG CHU KỲ NGHỈ ({formatMS(continuousStandingSeconds)} / {formatMS(standingResetSec)})
+                  </span>
+                ) : isStandingGoalReached ? (
                   <span className="text-emerald-700 font-extrabold flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5 inline" /> ĐÃ ĐẠT MỤC TIÊU ĐỨNG ({Math.floor(standingTargetSec / 60)} phút)!
                   </span>
@@ -236,19 +289,23 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
                     ĐANG ĐỨNG LÀM VIỆC ({formatMS(continuousStandingSeconds)} / {Math.floor(standingTargetSec / 60)}:00)
                   </span>
                 )
-              ) : continuousSittingSeconds >= thresholds.longSittingSec ? (
-                <span className="text-amber-800 font-extrabold">ĐÃ NGỒI QUÁ LÂU! HÃY ĐỨNG DẬY LÀM VIỆC</span>
+              ) : isLongSittingActive ? (
+                <span className="text-amber-800 font-extrabold">NGỒI QUÁ LÂU! HÃY ĐỨNG DẬY LÀM VIỆC</span>
               ) : (
                 <span className="text-slate-600 font-medium">Đang ngồi làm việc tiêu chuẩn</span>
               )}
             </div>
             <p className="text-[11px] opacity-90 mt-0.5">
-              {continuousStandingSeconds > 0 ? (
-                isStandingGoalReached 
+              {continuousStandingSeconds > 0 || postureStatus === 5 ? (
+                longSittingAlert
+                  ? `Đứng liên tục đủ ${formatMS(standingResetSec)} Raspberry Pi sẽ xóa cảnh báo ngồi quá lâu và lịch nhắc.`
+                  : isStandingGoalReached
                   ? 'Tuyệt vời! Cột sống đã được giải phóng áp lực. Bạn có thể ngồi xuống tiếp tục làm việc.'
-                  : `Hệ thống sẽ phát âm thanh báo khi bạn đứng đủ ${Math.floor(standingTargetSec / 60)} phút khuyến nghị.`
-              ) : continuousSittingSeconds >= thresholds.longSittingSec ? (
-                `Hệ thống khuyến nghị bạn đứng dậy làm việc trong ${Math.floor(standingTargetSec / 60)} phút để tránh thoái hóa cột sống.`
+                  : `Hệ thống sẽ ghi nhận khi bạn đứng đủ ${Math.floor(standingTargetSec / 60)} phút khuyến nghị.`
+              ) : isLongSittingActive ? (
+                isRepeatReminderEnabled
+                  ? `Bạn đã ngồi quá ngưỡng ${Math.floor(thresholds.longSittingSec / 60)} phút. Raspberry Pi nhắc đứng lặp lại mỗi ${formatMS(standReminderRepeatSec)}.`
+                  : 'Bạn đã ngồi quá lâu. Đã tắt nhắc đứng lặp lại (0s) — giữ cảnh báo cho tới khi đứng đủ thời gian reset.'
               ) : (
                 `Mục tiêu: Cứ sau ${Math.floor(thresholds.longSittingSec / 60)} phút ngồi, đứng dậy làm việc ${Math.floor(standingTargetSec / 60)} phút.`
               )}
@@ -256,21 +313,41 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({ timeStats, threshold
           </div>
         </div>
 
-        {/* Visual Progress Bar for Standing Goal */}
-        {continuousStandingSeconds > 0 && (
-          <div className="min-w-[160px] sm:w-48 shrink-0">
-            <div className="flex items-center justify-between text-[11px] font-mono font-bold mb-1">
-              <span>Tiến độ đứng:</span>
-              <span>{standingProgressPercent}%</span>
+        <div className="flex flex-col sm:items-end gap-2 shrink-0">
+          {/* Countdown chip from Pi data ONLY when standReminderRepeatSec > 0 and longSittingAlert is active */}
+          {isRepeatReminderEnabled && isLongSittingActive && piCountdownSeconds !== null && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 border border-amber-300 text-[11px] font-mono font-bold text-amber-900 whitespace-nowrap">
+              <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+              <span>Nhắc lại sau: {formatMS(piCountdownSeconds)}</span>
             </div>
-            <div className="tactile-progress-track">
-              <div
-                className="tactile-progress-fill"
-                style={{ width: `${standingProgressPercent}%` }}
-              ></div>
+          )}
+
+          {/* Visual Progress Bar for Standing Goal */}
+          {(continuousStandingSeconds > 0 || postureStatus === 5) && (
+            <div className="min-w-[160px] sm:w-48 shrink-0">
+              <div className="flex items-center justify-between text-[11px] font-mono font-bold mb-1">
+                <span>{longSittingAlert ? 'Tiến độ reset ngồi:' : 'Tiến độ đứng:'}</span>
+                <span>
+                  {longSittingAlert
+                    ? `${Math.min(100, Math.round((continuousStandingSeconds / Math.max(1, standingResetSec)) * 100))}%`
+                    : `${standingProgressPercent}%`}
+                </span>
+              </div>
+              <div className="tactile-progress-track">
+                <div
+                  className="tactile-progress-fill"
+                  style={{
+                    width: `${
+                      longSittingAlert
+                        ? Math.min(100, Math.round((continuousStandingSeconds / Math.max(1, standingResetSec)) * 100))
+                        : standingProgressPercent
+                    }%`,
+                  }}
+                ></div>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

@@ -24,19 +24,32 @@ export const NatureMetricGroup: React.FC<NatureMetricGroupProps> = ({
   thresholds,
   hasData = true,
 }) => {
-  const { bpm, spo2, postureStatus, postureLabel, inZone, trackingActive } = telemetry;
+  const { bpm, spo2, postureStatus, postureLabel, inZone, trackingActive, longSittingAlert } = telemetry;
+  const labelLower = (postureLabel || '').toLowerCase();
+  const isFaceAuthWaiting =
+    postureStatus === -1 && (
+      labelLower.includes('chờ xác thực') ||
+      labelLower.includes('xác thực khuôn mặt') ||
+      labelLower.includes('wait_login') ||
+      labelLower.includes('chưa verified') ||
+      labelLower.includes('phân công cho tài khoản khác')
+    );
 
   // Check errors and states
-  const isCameraError = 
-    (postureStatus === -1 && trackingActive === false) ||
-    Boolean(postureLabel && (
-      postureLabel.toLowerCase().includes('lỗi') || 
-      postureLabel.toLowerCase().includes('error') || 
-      postureLabel.toLowerCase().includes('mất camera') ||
-      postureLabel.toLowerCase().includes('cam')
-    ));
-  const isStanding = !isCameraError && (postureStatus === 5 || Boolean(postureLabel && postureLabel.toLowerCase().includes('đứng')));
-  const isAbsent = !isCameraError && !isStanding && (postureStatus === 2 || !inZone || Boolean(postureLabel && postureLabel.toLowerCase().includes('vắng')));
+  const isCameraError =
+    !isFaceAuthWaiting && (
+      (postureStatus === -1 && trackingActive === false) ||
+      Boolean(postureLabel && (
+        labelLower.includes('lỗi') ||
+        labelLower.includes('error') ||
+        labelLower.includes('mất camera') ||
+        labelLower.includes('cam')
+      ))
+    );
+  const isLegacyUnknown = !isCameraError && !isFaceAuthWaiting && postureStatus === 4;
+  const hasLongSitting = Boolean(longSittingAlert || postureStatus === 4);
+  const isStanding = !isCameraError && !isFaceAuthWaiting && !isLegacyUnknown && (postureStatus === 5 || (labelLower.includes('đứng') && !labelLower.includes('không ngồi')));
+  const isAbsent = !isCameraError && !isFaceAuthWaiting && !isLegacyUnknown && !isStanding && (postureStatus === 2 || !inZone || labelLower.includes('vắng'));
 
   // Heart status
   let hrStatus = 'Chờ cảm biến';
@@ -74,22 +87,38 @@ export const NatureMetricGroup: React.FC<NatureMetricGroupProps> = ({
   let postureDisplay = 'Chuẩn';
   let postureSub = 'Cột sống chuẩn';
   let postureColor = 'text-emerald-400';
-  if (isCameraError) {
+  if (isFaceAuthWaiting) {
+    postureDisplay = 'Chờ xác thực';
+    postureSub = 'Quét khuôn mặt';
+    postureColor = 'text-amber-300';
+  } else if (isCameraError) {
     postureDisplay = 'Lỗi Cam';
     postureSub = 'Ngắt kết nối USB';
     postureColor = 'text-rose-400';
+  } else if (isLegacyUnknown) {
+    postureDisplay = 'Không xác định';
+    postureSub = 'Dữ liệu cũ';
+    postureColor = 'text-amber-400';
   } else if (isStanding) {
     postureDisplay = 'Đang đứng';
-    postureSub = 'Giải phóng cột sống';
+    postureSub = hasLongSitting ? 'Đang trong chu kỳ nghỉ' : 'Giải phóng cột sống';
     postureColor = 'text-indigo-400';
   } else if (isAbsent) {
     postureDisplay = 'Vắng mặt';
     postureSub = 'Ngoài vùng quan sát';
     postureColor = 'text-slate-400';
-  } else if (postureStatus === 1 || postureStatus === 3 || postureStatus === 4) {
+  } else if (postureStatus === 3) {
+    postureDisplay = 'Sai tư thế lâu';
+    postureSub = 'Cúi gù kéo dài';
+    postureColor = 'text-rose-400';
+  } else if (postureStatus === 1) {
     postureDisplay = 'Sai tư thế';
     postureSub = 'Cúi gù / Lệch cổ';
     postureColor = 'text-amber-400';
+  } else if (postureStatus === -1) {
+    postureDisplay = 'Chưa xác định';
+    postureSub = 'Đang đồng bộ';
+    postureColor = 'text-slate-300';
   }
 
   return (
@@ -156,10 +185,19 @@ export const NatureMetricGroup: React.FC<NatureMetricGroupProps> = ({
           </div>
         </div>
 
-        <div className="my-2">
-          <span className={`text-xl sm:text-2xl font-black tracking-tight ${postureColor}`}>
+        <div className="my-2 space-y-1">
+          <span className={`block text-xl sm:text-2xl font-black tracking-tight ${postureColor}`}>
             {postureDisplay}
           </span>
+          {hasLongSitting && (
+            <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+              isStanding
+                ? 'bg-indigo-950/70 text-indigo-200 border-indigo-400/40'
+                : 'bg-amber-950/70 text-amber-300 border-amber-400/40'
+            }`}>
+              {isStanding ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu'}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center justify-between pt-1 border-t border-emerald-500/10 text-[11px]">
