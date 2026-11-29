@@ -289,7 +289,7 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({
                     value={config.url}
                     onChange={(e) => {
                       let val = e.target.value.trim();
-                      const matchUrl = val.match(/NEXT_PUBLIC_SUPABASE_URL=["']?([^"'\s\n\r]+)["']?/);
+                      const matchUrl = val.match(/(?:NEXT_PUBLIC_|VITE_)?SUPABASE_URL=["']?([^"'\s\n\r]+)["']?/);
                       if (matchUrl && matchUrl[1]) val = matchUrl[1];
                       setConfig({ ...config, url: val });
                     }}
@@ -321,7 +321,7 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({
                     value={config.anonKey}
                     onChange={(e) => {
                       let val = e.target.value.trim();
-                      const matchKey = val.match(/NEXT_PUBLIC_SUPABASE_ANON_KEY=["']?([^"'\s\n\r]+)["']?/);
+                      const matchKey = val.match(/(?:NEXT_PUBLIC_|VITE_)?SUPABASE_(?:ANON_)?KEY=["']?([^"'\s\n\r]+)["']?/);
                       if (matchKey && matchKey[1]) {
                         val = matchKey[1];
                       }
@@ -374,7 +374,7 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({
                 <button
                   type="button"
                   onClick={handleTestConnection}
-                  disabled={isTesting || !config.anonKey}
+                  disabled={isTesting}
                   className="px-4 py-2 rounded-xl tactile-btn-white font-bold cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-emerald-700 ${isTesting ? 'animate-spin' : ''}`} />
@@ -445,7 +445,7 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({
                   <button
                     type="button"
                     onClick={handleRunTestQuery}
-                    disabled={isQuerying || !config.anonKey}
+                    disabled={isQuerying}
                     className="px-3.5 py-1.5 rounded-xl tactile-btn-primary font-bold cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isQuerying ? 'animate-spin' : ''}`} />

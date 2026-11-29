@@ -1713,6 +1713,10 @@ export default function App() {
 
     fetchSupabaseHistory('all', curId, currentUser.email)
       .then(result => {
+        if (result.error) {
+          console.warn('[Supabase] Lỗi tải lịch sử:', result.error);
+          return;
+        }
         if (result.data) {
           // Lấy đúng danh sách bản ghi từ Supabase PostgreSQL
           const userOnly = result.data.filter(l =>
@@ -1730,9 +1734,6 @@ export default function App() {
               localStorage.removeItem(`theodoisk_history_${curId}`);
             }
           } catch {}
-        }
-        if (result.error) {
-          console.warn('[Supabase] Lỗi tải lịch sử:', result.error);
         }
       })
       .finally(() => {

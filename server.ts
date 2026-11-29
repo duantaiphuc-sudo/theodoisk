@@ -1763,6 +1763,17 @@ function generateErgonomicAnalysisServer(params: {
 
 // 5. Secure Supabase Telemetry Endpoints (Task S4)
 
+// GET /api/telemetry/status: Kiểm tra trạng thái cấu hình Supabase trên server (không lộ key)
+app.get(['/api/telemetry/status', '/telemetry/status'], async (req: Request, res: Response) => {
+  const authUser = await verifyAuthToken(req, res);
+  if (!authUser) return;
+  const activeSupabase = resolveSupabaseClient(req);
+  return res.json({
+    configuredOnServer: Boolean(supabase),
+    configured: Boolean(activeSupabase),
+  });
+});
+
 // POST /api/telemetry/log: Ghi bản ghi sinh trắc học sau khi xác thực Token
 app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Response) => {
   const authUser = await verifyAuthToken(req, res);
@@ -1779,6 +1790,7 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
     in_zone,
     tracking_active,
     has_alert,
+    alert_type,
     device,
     created_at
   } = req.body;
@@ -1787,19 +1799,23 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
   const targetUserId = authUser.admin ? (user_id || authUser.uid) : authUser.uid;
 
   // Kiểm tra kiểu dữ liệu và khoảng giá trị sinh trắc học
-  const numBpm = Number(bpm);
-  const numSpo2 = Number(spo2);
+  const rawBpm = Number(bpm);
+  const rawSpo2 = Number(spo2);
   const numPosture = Number(posture_status);
 
-  if (isNaN(numBpm) || numBpm < 0 || numBpm > 250) {
+  if (isNaN(rawBpm) || rawBpm < 0 || rawBpm > 250) {
     return res.status(400).json({ error: 'Giá trị bpm không hợp lệ (cho phép từ 0 đến 250)' });
   }
-  if (isNaN(numSpo2) || numSpo2 < 0 || numSpo2 > 100) {
+  if (isNaN(rawSpo2) || rawSpo2 < 0 || rawSpo2 > 100) {
     return res.status(400).json({ error: 'Giá trị spo2 không hợp lệ (cho phép từ 0 đến 100)' });
   }
   if (isNaN(numPosture) || !Number.isInteger(numPosture) || numPosture < -1 || numPosture > 5) {
     return res.status(400).json({ error: 'Giá trị posture_status không hợp lệ (cho phép số nguyên từ -1 đến 5)' });
   }
+
+  // Cột bpm trong schema PostgreSQL là INT; ép kiểu số nguyên để tránh lỗi invalid input syntax for type integer
+  const numBpm = Math.round(rawBpm);
+  const numSpo2 = Number(rawSpo2.toFixed(1));
 
   const activeSupabase = resolveSupabaseClient(req);
   if (!activeSupabase) {
@@ -1822,6 +1838,7 @@ app.post(['/api/telemetry/log', '/telemetry/log'], async (req: Request, res: Res
       in_zone: Boolean(in_zone ?? true),
       tracking_active: Boolean(tracking_active ?? true),
       has_alert: Boolean(has_alert),
+      alert_type: typeof alert_type === 'string' && alert_type.trim() ? alert_type.trim().slice(0, 120) : null,
       device: typeof device === 'string' ? device.slice(0, 50) : 'pi4_node'
     };
 

@@ -196,36 +196,44 @@ export async function testSupabaseConnection(
   config?: SupabaseConnectionConfig
 ): Promise<{ success: boolean; message: string; tableExists?: boolean }> {
   const currentCfg = config || getSavedSupabaseConfig();
-  if (!currentCfg.url || !currentCfg.anonKey) {
-    return {
-      success: false,
-      message: 'Vui lòng nhập đầy đủ Supabase URL và Supabase Anon Key.',
-    };
-  }
+  let apiErrorMessage = '';
 
   try {
     const token = await getAuthToken();
     if (token) {
       const res = await fetch('/api/telemetry/history?limit=1', {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: getSupabaseHeaders(currentCfg, token)
       });
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json') && res.ok) {
-        return {
-          success: true,
-          tableExists: true,
-          message: 'Kết nối máy chủ API và cơ sở dữ liệu Supabase thành công!',
-        };
+      if (contentType.includes('application/json')) {
+        const json = await res.json().catch(() => null);
+        if (res.ok) {
+          return {
+            success: true,
+            tableExists: true,
+            message: 'Kết nối máy chủ API và cơ sở dữ liệu Supabase thành công!',
+          };
+        }
+        if (json?.error) {
+          apiErrorMessage = String(json.error);
+        }
       }
     }
   } catch {}
+
+  if (!currentCfg.url || !currentCfg.anonKey) {
+    return {
+      success: false,
+      message: apiErrorMessage || 'Vui lòng nhập đầy đủ Supabase URL và Supabase Anon Key (hoặc cấu hình biến môi trường trên server).',
+    };
+  }
 
   // Fallback: Kiểm tra trực tiếp bằng Supabase Client Singleton
   const client = getSupabaseClient(currentCfg);
   if (!client) {
     return {
       success: false,
-      message: 'Chưa cấu hình URL và Anon Key trong bảng Supabase SQL.',
+      message: apiErrorMessage || 'Chưa cấu hình URL và Anon Key trong bảng Supabase SQL.',
     };
   }
 
@@ -276,13 +284,17 @@ export async function insertTelemetryToSupabase(
     return false;
   }
 
+  const rawTs = (telemetry as TelemetryLog).timestamp;
+  const parsedTs = rawTs ? Date.parse(rawTs) : NaN;
+  const createdAt = !isNaN(parsedTs) ? new Date(parsedTs).toISOString() : new Date().toISOString();
+
   const row = {
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
     user_id: user?.id || (telemetry as TelemetryLog).userId || 'guest',
     user_email: user?.email || (telemetry as TelemetryLog).userEmail || '',
     user_name: user?.fullName || (telemetry as TelemetryLog).userName || '',
-    bpm: Number(telemetry.bpm) || 0,
-    spo2: Number(telemetry.spo2) || 0,
+    bpm: Math.round(Number(telemetry.bpm) || 0),
+    spo2: Number((Number(telemetry.spo2) || 0).toFixed(1)),
     posture_status: pStatus,
     posture_label: telemetry.postureLabel || 'Chưa có dữ liệu',
     in_zone: Boolean((telemetry as any).inZone ?? true),
@@ -304,6 +316,11 @@ export async function insertTelemetryToSupabase(
       if (res.ok) {
         const json = await res.json().catch(() => null);
         if (json && json.success) return true;
+      } else {
+        const errJson = await res.json().catch(() => null);
+        if (errJson?.error) {
+          console.warn('[SupabaseService] /api/telemetry/log error:', res.status, errJson.error);
+        }
       }
     }
   } catch (err) {
@@ -350,6 +367,7 @@ export async function fetchSupabaseHistory(
   };
 
   const cfg = getSavedSupabaseConfig();
+  let apiError = '';
 
   // 1. Thử fetch qua Server API an toàn với thông tin credentials truyền kèm
   try {
@@ -364,33 +382,34 @@ export async function fetchSupabaseHistory(
         headers: getSupabaseHeaders(cfg, token)
       });
 
-      if (res.ok) {
-        const contentType = res.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const result = await res.json();
-          const rawData = result?.data || [];
-          if (Array.isArray(rawData) && rawData.length > 0) {
-            const formatted = mapRawDataToTelemetryLogs(rawData);
-            return {
-              data: formatted,
-              stats: result.stats || calculateStats(formatted),
-            };
-          }
-        }
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const result = await res.json();
+        const rawData = Array.isArray(result?.data) ? result.data : [];
+        const formatted = mapRawDataToTelemetryLogs(rawData);
+        return {
+          data: formatted,
+          stats: result.stats || calculateStats(formatted),
+        };
+      } else if (contentType.includes('application/json')) {
+        const errBody = await res.json().catch(() => null);
+        if (errBody?.error) apiError = String(errBody.error);
       }
     }
   } catch (apiErr) {
     console.warn('[SupabaseService] Lỗi kết nối /api/telemetry/history (sử dụng fallback direct client):', apiErr);
   }
 
-  // 2. Fallback Singleton Client nếu API Server không sẵn sàng hoặc không có dữ liệu
+  // 2. Fallback Singleton Client nếu API Server không sẵn sàng
   const client = getSupabaseClient(cfg);
   if (!client) {
-    return emptyResult;
+    return {
+      ...emptyResult,
+      error: apiError || 'Chưa cấu hình Supabase URL hoặc Anon Key.',
+    };
   }
 
   try {
-    const cfg = getSavedSupabaseConfig();
     let queryBuilder = client
       .from(cfg.tableName || 'telemetry_logs')
       .select('*')
@@ -404,7 +423,10 @@ export async function fetchSupabaseHistory(
     const { data: rawData, error } = await queryBuilder;
     if (error) {
       console.warn('Lỗi truy vấn Supabase Singleton Client:', error.message);
-      return emptyResult;
+      return {
+        ...emptyResult,
+        error: `Lỗi Supabase: ${error.message}`,
+      };
     }
 
     const formatted = mapRawDataToTelemetryLogs(rawData || []);
@@ -412,9 +434,12 @@ export async function fetchSupabaseHistory(
       data: formatted,
       stats: calculateStats(formatted),
     };
-  } catch (directErr) {
+  } catch (directErr: any) {
     console.warn('[SupabaseService] Lỗi truy vấn Supabase Direct Client:', directErr);
-    return emptyResult;
+    return {
+      ...emptyResult,
+      error: directErr?.message || apiError || 'Không thể kết nối Supabase.',
+    };
   }
 }
 
@@ -481,25 +506,25 @@ function calculateStats(logs: TelemetryLog[]) {
 }
 
 export async function clearSupabaseHistory(targetUserId?: string, _targetUserEmail?: string): Promise<boolean> {
+  const cfg = getSavedSupabaseConfig();
   try {
     const token = await getAuthToken();
     if (token) {
       const res = await fetch(`/api/telemetry/history?userId=${encodeURIComponent(targetUserId || 'all')}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: getSupabaseHeaders(cfg, token)
       });
       if (res.ok) return true;
     }
   } catch {}
 
-  const client = getSupabaseClient();
+  const client = getSupabaseClient(cfg);
   if (client) {
-    const cfg = getSavedSupabaseConfig();
     let q = client.from(cfg.tableName || 'telemetry_logs').delete();
     if (targetUserId && targetUserId !== 'all') {
       q = q.eq('user_id', targetUserId);
     } else {
-      q = q.neq('id', '0');
+      q = q.gte('id', 0);
     }
     const { error } = await q;
     return !error;
@@ -508,20 +533,20 @@ export async function clearSupabaseHistory(targetUserId?: string, _targetUserEma
 }
 
 export async function deleteSingleLogFromSupabase(id: string): Promise<boolean> {
+  const cfg = getSavedSupabaseConfig();
   try {
     const token = await getAuthToken();
     if (token) {
       const res = await fetch(`/api/telemetry/history?id=${encodeURIComponent(id)}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: getSupabaseHeaders(cfg, token)
       });
       if (res.ok) return true;
     }
   } catch {}
 
-  const client = getSupabaseClient();
+  const client = getSupabaseClient(cfg);
   if (client) {
-    const cfg = getSavedSupabaseConfig();
     const { error } = await client.from(cfg.tableName || 'telemetry_logs').delete().eq('id', id);
     return !error;
   }
@@ -598,19 +623,15 @@ export async function syncOHPSToSupabase(
   }
 ): Promise<OHPSSyncResult> {
   const cfg = getSavedSupabaseConfig();
+  if (cfg.isConnected === false || cfg.autoSync === false) {
+    return { success: false, message: 'Supabase đang ở chế độ Ngắt kết nối (Test).' };
+  }
   if (!userId) {
     return { success: false, message: 'Chưa xác định tài khoản người dùng.' };
   }
 
   const cleanUrl = (cfg.url || '').trim();
   const cleanKey = (cfg.anonKey || '').trim();
-
-  if (!cleanUrl || !cleanKey) {
-    return { 
-      success: false, 
-      message: 'Chưa cấu hình Supabase URL hoặc Anon Key. Vui lòng vào Cấu hình Supabase để kết nối.' 
-    };
-  }
 
   const todayStr = summary.date || new Date().toISOString().slice(0, 10);
   const postureScore = Math.min(100, Math.max(0, Math.round(Number(summary.posture_score) || 0)));
@@ -641,7 +662,8 @@ export async function syncOHPSToSupabase(
     supabaseConfig: cfg
   };
 
-  // 1. Thử qua backend API endpoint (/api/telemetry/ohps-summary)
+  let apiErrMessage = '';
+  // 1. Thử qua backend API endpoint (/api/telemetry/ohps-summary) — hỗ trợ cả cấu hình server env
   try {
     const token = await getAuthToken();
     if (token) {
@@ -651,21 +673,29 @@ export async function syncOHPSToSupabase(
         body: JSON.stringify(payload),
       });
 
-      if (res.ok) {
-        const json = await res.json().catch(() => null);
-        if (json && json.success) {
-          const nowStr = new Date().toLocaleTimeString('vi-VN');
-          return {
-            success: true,
-            message: `Đã đồng bộ điểm OHPS (${ohpsScore}đ) vào Supabase thành công!`,
-            timestamp: nowStr,
-            score: ohpsScore
-          };
-        }
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && json.success) {
+        const nowStr = new Date().toLocaleTimeString('vi-VN');
+        return {
+          success: true,
+          message: `Đã đồng bộ điểm OHPS (${ohpsScore}đ) vào Supabase thành công!`,
+          timestamp: nowStr,
+          score: ohpsScore
+        };
+      }
+      if (json?.error) {
+        apiErrMessage = String(json.error);
       }
     }
   } catch (apiErr) {
     console.warn('[SupabaseService] API sync OHPS error, fallback direct client:', apiErr);
+  }
+
+  if (!cleanUrl || !cleanKey) {
+    return { 
+      success: false, 
+      message: apiErrMessage || 'Chưa cấu hình Supabase URL hoặc Anon Key. Vui lòng vào Cấu hình Supabase để kết nối.' 
+    };
   }
 
   // 2. Fallback trực tiếp qua Direct Supabase Client
@@ -673,7 +703,7 @@ export async function syncOHPSToSupabase(
   if (!client) {
     return {
       success: false,
-      message: 'Không thể kết nối Supabase client. Vui lòng kiểm tra lại URL và Anon Key.'
+      message: apiErrMessage || 'Không thể kết nối Supabase client. Vui lòng kiểm tra lại URL và Anon Key.'
     };
   }
 
