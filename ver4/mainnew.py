@@ -66,6 +66,7 @@ from firebase_manager import FirebaseManager
 from tft_display_worker import TftDisplayWorker
 from health_output import resolve_health_output
 from posture_stabilizer import PostureStabilizer, PostureDisplayView
+from time_tracker import ActivityTimeTracker
 
 
 # ============================================================
@@ -73,12 +74,14 @@ from posture_stabilizer import PostureStabilizer, PostureDisplayView
 # ============================================================
 
 FIREBASE_PUSH_INTERVAL = 1.5
+TIME_STATS_PUSH_INTERVAL = 10.0
 
 # Status mapping used by the current app/Firebase schema.
 STATUS_GOOD = 0
 STATUS_BAD = 1
 STATUS_ABSENT = 2
 STATUS_LONG_BAD = 3
+STATUS_STAND = 5
 STATUS_UNKNOWN = -1
 
 # Keep this aligned with the previous application behavior.
@@ -110,7 +113,7 @@ def fmt(value, digits=1):
         return "--"
 
 
-def posture_to_schema(snapshot, bad_duration):
+def posture_to_schema(snapshot, bad_duration, long_bad_seconds=LONG_BAD_SECONDS):
     """
     Convert posture_worker string state to the numeric schema
     consumed by the current app.
@@ -137,7 +140,7 @@ def posture_to_schema(snapshot, bad_duration):
         )
 
     if status == "BAD":
-        if bad_duration >= LONG_BAD_SECONDS:
+        if bad_duration >= long_bad_seconds:
             return (
                 STATUS_LONG_BAD,
                 "Sai tư thế lâu",
@@ -153,11 +156,8 @@ def posture_to_schema(snapshot, bad_duration):
         )
 
     if status == "STAND":
-        # Camera still tracks a person, but this node is not in a
-        # seated-posture state. The current app schema uses status 2
-        # for "not seated / away".
         return (
-            STATUS_ABSENT,
+            STATUS_STAND,
             "Đứng / Không ngồi",
             True,
             True,
@@ -351,16 +351,25 @@ class FirebasePublisher:
 
         self.lock = threading.Lock()
         self.state = None
+        self._pending_time_dirty = False
+        self._pending_archives = []
 
         self.running = False
         self.thread = None
 
         self.last_ok = 0.0
         self.last_error = 0.0
+        self._last_time_push = 0.0
 
     def update(self, state):
         with self.lock:
-            self.state = dict(state)
+            copied = dict(state)
+            if copied.pop("time_dirty", False):
+                self._pending_time_dirty = True
+            archive_item = copied.pop("archive_item", None)
+            if archive_item is not None:
+                self._pending_archives.append(archive_item)
+            self.state = copied
 
     def start(self):
         if self.running:
@@ -388,6 +397,9 @@ class FirebasePublisher:
 
             with self.lock:
                 state = dict(self.state) if self.state else None
+                time_dirty = self._pending_time_dirty
+                archives = list(self._pending_archives)
+                self._pending_archives.clear()
 
             if state is None:
                 time.sleep(0.05)
@@ -408,25 +420,58 @@ class FirebasePublisher:
                     # UID and metrics go in ONE Firestore write. Never associate
                     # health data with a previous user after reassignment.
                     uid = state.get("userId")
-                    if not self.face_controller.authorized_session(uid):
+                    verified = self.face_controller.authorized_session(uid)
+                    if not verified:
                         uid = None
-                        state = {
+                        device_payload = {
+                            "userId": None,
                             "posture_status": STATUS_UNKNOWN,
-                            "posture_label": "Chưa xác thực khuôn mặt",
-                            "is_in_zone": False, "tracking_active": False,
-                            "bpm": 0.0, "spo2": 0.0,
+                            "posture_label": state.get("posture_label") or "Chưa xác thực khuôn mặt",
+                            "is_in_zone": False,
+                            "tracking_active": False,
+                            "bpm": 0.0,
+                            "heart_rate": 0.0,
+                            "spo2": 0.0,
+                            "session_id": None,
+                            "session_status": state.get("session_status") or "WAIT_LOGIN",
+                            "timestamp": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
                         }
-                    self.manager.doc_ref.set({
-                        "userId": uid,
-                        "posture_status": int(state["posture_status"]),
-                        "posture_label": str(state["posture_label"]),
-                        "is_in_zone": bool(state["is_in_zone"]),
-                        "tracking_active": bool(state["tracking_active"]),
-                        "bpm": float(state["bpm"]),
-                        "heart_rate": float(state["bpm"]),
-                        "spo2": float(state["spo2"]),
-                        "timestamp": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
-                    }, merge=True)
+                    else:
+                        time_snap = state.get("time_snapshot") or {}
+                        device_payload = {
+                            "userId": uid,
+                            "posture_status": int(state["posture_status"]),
+                            "posture_label": str(state["posture_label"]),
+                            "is_in_zone": bool(state["is_in_zone"]),
+                            "tracking_active": bool(state["tracking_active"]),
+                            "bpm": float(state["bpm"]),
+                            "heart_rate": float(state["bpm"]),
+                            "spo2": float(state["spo2"]),
+                            "long_sitting_alert": bool(time_snap.get("longSittingAlert", False)),
+                            "continuous_sitting_seconds": int(time_snap.get("continuousSittingSeconds", 0) or 0),
+                            "next_stand_reminder_in_sec": time_snap.get("nextStandReminderInSec"),
+                            "next_stand_reminder_at": time_snap.get("nextStandReminderAt"),
+                            "session_id": state.get("session_id"),
+                            "session_status": state.get("session_status") or "VERIFIED",
+                            "timestamp": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
+                        }
+                    self.manager.doc_ref.set(device_payload, merge=True)
+
+                    if uid and archives:
+                        for prev_day, prev_snap in archives:
+                            self.manager.archive_day_time_stats(uid, prev_day, prev_snap)
+
+                    if verified and uid and state.get("time_snapshot"):
+                        time_due = time_dirty or (now - self._last_time_push >= TIME_STATS_PUSH_INTERVAL)
+                        if time_due:
+                            if self.manager.safe_publish_time_stats(
+                                uid,
+                                state["time_snapshot"],
+                                session_id=state.get("session_id"),
+                            ):
+                                self._last_time_push = now
+                                with self.lock:
+                                    self._pending_time_dirty = False
                     ok = True
 
                 if ok:
@@ -567,11 +612,15 @@ def main():
 
     bad_start = None
     last_bad_duration = 0.0
+    long_bad_seconds = LONG_BAD_SECONDS
     posture_filter = PostureStabilizer()
     posture_view = None
     stable_posture_status = "VERIFYING"
     last_posture_observation = None
     last_posture_status_printed = None
+    time_tracker = ActivityTimeTracker()
+    last_bound_uid = None
+    last_thresholds_fetch = 0.0
 
     print()
     print("=" * 64)
@@ -810,10 +859,11 @@ def main():
             ) = posture_to_schema(
                 posture_snapshot,
                 last_bad_duration,
+                long_bad_seconds=long_bad_seconds,
             )
 
             # --------------------------------------------------
-            # HEALTH
+            # HEALTH & ACTIVITY TIME TRACKER
             # --------------------------------------------------
 
             health_result = sampler.snapshot()
@@ -823,14 +873,55 @@ def main():
                 health_session_finger_rearmed = True
             health_allowed = verified and (face_controller is None or health_session_finger_rearmed)
             bpm, spo2 = health_to_schema(health_result) if health_allowed else (0.0, 0.0)
+            camera_offline = posture_snapshot.get("camera_online") is False
             if not verified:
                 # README face guide: a lost USB camera is an AI hardware error,
                 # never the same as an absent employee or a locked login.
                 # AI may be stale during intentional pause while camera remains online.
-                camera_offline = posture_snapshot.get("camera_online") is False
                 posture_status = STATUS_UNKNOWN
                 posture_label = "Lỗi AI" if camera_offline else "Chưa xác thực khuôn mặt"
                 is_in_zone, tracking_active = False, False
+
+            active_uid = face_state["uid"] if (face_controller and verified) else None
+            if active_uid:
+                if active_uid != last_bound_uid:
+                    existing_time_doc = firebase.get_user_time_stats(active_uid) if firebase else None
+                    thresh_doc = firebase.get_user_thresholds(active_uid) if firebase else None
+                    if isinstance(thresh_doc, dict):
+                        time_tracker.set_thresholds(
+                            long_sitting_sec=thresh_doc.get("longSittingSec", 3600),
+                            standing_target_sec=thresh_doc.get("standingTargetSec", 300),
+                            standing_reset_sec=thresh_doc.get("standingResetSec", 300),
+                            stand_reminder_repeat_sec=thresh_doc.get("standReminderRepeatSec", 300),
+                            incorrect_posture_sec=thresh_doc.get("incorrectPostureSec", 30),
+                        )
+                        long_bad_seconds = float(thresh_doc.get("longIncorrectSec") or LONG_BAD_SECONDS)
+                    time_tracker.bind_user(active_uid, existing_doc=existing_time_doc)
+                    last_bound_uid = active_uid
+                    last_thresholds_fetch = now
+                elif firebase and (now - last_thresholds_fetch >= 60.0):
+                    thresh_doc = firebase.get_user_thresholds(active_uid)
+                    if isinstance(thresh_doc, dict):
+                        time_tracker.set_thresholds(
+                            long_sitting_sec=thresh_doc.get("longSittingSec", 3600),
+                            standing_target_sec=thresh_doc.get("standingTargetSec", 300),
+                            standing_reset_sec=thresh_doc.get("standingResetSec", 300),
+                            stand_reminder_repeat_sec=thresh_doc.get("standReminderRepeatSec", 300),
+                            incorrect_posture_sec=thresh_doc.get("incorrectPostureSec", 30),
+                        )
+                        long_bad_seconds = float(thresh_doc.get("longIncorrectSec") or LONG_BAD_SECONDS)
+                    last_thresholds_fetch = now
+
+                time_tracker.update(
+                    posture_status=posture_status,
+                    tracking_active=tracking_active,
+                    in_zone=is_in_zone,
+                    verified=verified,
+                    camera_error=camera_offline,
+                    now_mono=now,
+                )
+            else:
+                time_tracker.pause()
 
             # --------------------------------------------------
             # PUBLISH SHARED SNAPSHOT TO FIREBASE + ST7789
@@ -839,6 +930,9 @@ def main():
                 health.print_status(health_result)
 
             if now - last_state_update >= STATE_UPDATE_INTERVAL:
+                time_snap = time_tracker.snapshot() if active_uid else None
+                time_dirty = time_tracker.consume_dirty() if active_uid else False
+                archive_item = time_tracker.pop_pending_archive() if active_uid else None
                 publisher.update(
                     {
                         "posture_status": posture_status,
@@ -847,7 +941,12 @@ def main():
                         "tracking_active": tracking_active,
                         "bpm": bpm,
                         "spo2": spo2,
-                        "userId": (face_state["uid"] if face_controller and verified else None),
+                        "userId": active_uid,
+                        "session_id": face_state.get("session_id") if face_state else None,
+                        "session_status": face_state["status"] if face_state else "DISABLED",
+                        "time_snapshot": time_snap,
+                        "time_dirty": time_dirty,
+                        "archive_item": archive_item,
                     }
                 )
                 if tft is not None:
@@ -946,6 +1045,16 @@ def main():
             except Exception as exc:
                 print("Firebase publisher stop error:", exc)
 
+        if firebase is not None and time_tracker.uid:
+            try:
+                firebase.safe_publish_time_stats(
+                    time_tracker.uid,
+                    time_tracker.snapshot(),
+                    session_id=None,
+                )
+            except Exception as exc:
+                print("Final time stats flush warning:", exc)
+
         if face_controller is not None:
             try:
                 face_controller.stop()
@@ -960,6 +1069,7 @@ def main():
                         "posture_label": "Đã kết thúc phiên", "is_in_zone": False,
                         "tracking_active": False, "bpm": 0.0,
                         "heart_rate": 0.0, "spo2": 0.0,
+                        "session_id": None, "session_status": "STOPPED",
                         "timestamp": _firestore.SERVER_TIMESTAMP,
                     }, merge=True)
                 except Exception as exc:

@@ -2,6 +2,13 @@ import { getAuth, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc, getDocFromServer, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import type { AlertThresholds, TimeCalculations } from '../types';
 import { initializeFirebaseApp, getAppFirestore, getSavedFirebaseConfig } from './firebase';
+import {
+  DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
+  DEFAULT_TELEMETRY_FRESHNESS_SEC,
+  extractPiHeartbeatMs,
+  normalizePiOfflineTimeoutSec,
+  normalizeTelemetryFreshnessSec,
+} from '../domain/piLiveness';
 
 // These numbers map exactly to Python activity_settings.DEFAULTS.
 export const DEFAULT_PI_THRESHOLDS: AlertThresholds = {
@@ -15,6 +22,8 @@ export const DEFAULT_PI_THRESHOLDS: AlertThresholds = {
   standingTargetSec: 300,
   standingResetSec: 300,
   standReminderRepeatSec: 300,
+  piOfflineTimeoutSec: DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
+  telemetryFreshnessSec: DEFAULT_TELEMETRY_FRESHNESS_SEC,
   soundEnabled: true,
   voiceAlertEnabled: true,
   browserNotificationEnabled: true,
@@ -32,6 +41,8 @@ const NUMERIC_KEYS: Array<keyof AlertThresholds> = [
   'standingTargetSec',
   'standingResetSec',
   'standReminderRepeatSec',
+  'piOfflineTimeoutSec',
+  'telemetryFreshnessSec',
 ];
 
 const BOOLEAN_KEYS: Array<keyof AlertThresholds> = [
@@ -49,6 +60,14 @@ export function sanitizeThresholds(input: Partial<AlertThresholds> | Record<stri
 
   for (const key of NUMERIC_KEYS) {
     const raw = (input as any)?.[key];
+    if (key === 'piOfflineTimeoutSec') {
+      clean[key] = normalizePiOfflineTimeoutSec(raw);
+      continue;
+    }
+    if (key === 'telemetryFreshnessSec') {
+      clean[key] = normalizeTelemetryFreshnessSec(raw);
+      continue;
+    }
     const fallback = Number(DEFAULT_PI_THRESHOLDS[key] ?? 0);
     if (raw === undefined || raw === null || raw === '') {
       clean[key] = fallback;
@@ -258,8 +277,11 @@ export function watchPiSettings(
 }
 
 export interface PiTimeSnapshot {
+  uid: string;
   deviceId: string;
   dateKey: string;
+  updatedAtMs: number | null;
+  sessionId?: string | null;
   longSittingAlert?: boolean;
   counters: TimeCalculations;
 }
@@ -287,9 +309,14 @@ export function watchPiTimeStats(
             onData(null);
             return;
           }
-          const d = snap.data();
+          const d = snap.data() as Record<string, any>;
+          const nested = (d.counters && typeof d.counters === 'object') ? (d.counters as Record<string, any>) : {};
+          const pick = (camel: string, snake: string) =>
+            nested[camel] ?? nested[snake] ?? d[camel] ?? d[snake];
           const clean = (v: unknown) => Math.max(0, Math.floor(Number(v) || 0));
-          const rawNextAt = d.nextStandReminderAt ?? d.next_stand_reminder_at ?? null;
+          const updatedAtMs = extractPiHeartbeatMs(d);
+          const sessionIdRaw = d.sessionId ?? d.session_id ?? null;
+          const rawNextAt = pick('nextStandReminderAt', 'next_stand_reminder_at') ?? null;
           let nextStandReminderAt: string | number | null = null;
           if (rawNextAt !== undefined && rawNextAt !== null) {
             if (typeof rawNextAt === 'object' && typeof rawNextAt.toDate === 'function') {
@@ -298,26 +325,30 @@ export function watchPiTimeStats(
               nextStandReminderAt = rawNextAt;
             }
           }
-          const rawNextIn = d.nextStandReminderInSec ?? d.next_stand_reminder_in_sec ?? null;
+          const rawNextIn = pick('nextStandReminderInSec', 'next_stand_reminder_in_sec') ?? null;
           const nextStandReminderInSec =
             rawNextIn !== undefined && rawNextIn !== null && !isNaN(Number(rawNextIn))
               ? Math.max(0, Math.floor(Number(rawNextIn)))
               : null;
 
           onData({
-            deviceId: String(d.deviceId || ''),
-            dateKey: String(d.dateKey || ''),
+            uid: String(d.uid || d.userId || d.user_id || uid),
+            deviceId: String(d.deviceId || d.device_id || ''),
+            dateKey: String(d.dateKey || d.date_key || ''),
+            updatedAtMs,
+            sessionId: sessionIdRaw ? String(sessionIdRaw) : null,
             longSittingAlert:
               d.longSittingAlert !== undefined || d.long_sitting_alert !== undefined
                 ? Boolean(d.longSittingAlert ?? d.long_sitting_alert)
                 : undefined,
             counters: {
-              sittingSeconds: clean(d.sittingSeconds),
-              standingSeconds: clean(d.standingSeconds),
-              movingSeconds: clean(d.movingSeconds),
-              badPostureSeconds: clean(d.badPostureSeconds),
-              continuousSittingSeconds: clean(d.continuousSittingSeconds),
-              continuousStandingSeconds: clean(d.continuousStandingSeconds),
+              sittingSeconds: clean(pick('sittingSeconds', 'sitting_seconds')),
+              standingSeconds: clean(pick('standingSeconds', 'standing_seconds')),
+              movingSeconds: clean(pick('movingSeconds', 'moving_seconds')),
+              badPostureSeconds: clean(pick('badPostureSeconds', 'bad_posture_seconds')),
+              continuousSittingSeconds: clean(pick('continuousSittingSeconds', 'continuous_sitting_seconds')),
+              continuousStandingSeconds: clean(pick('continuousStandingSeconds', 'continuous_standing_seconds')),
+              continuousBadPostureSeconds: clean(pick('continuousBadPostureSeconds', 'continuous_bad_posture_seconds')),
               nextStandReminderAt,
               nextStandReminderInSec,
             },

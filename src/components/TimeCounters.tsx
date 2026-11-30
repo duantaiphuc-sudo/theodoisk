@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Armchair, Footprints, AlertTriangle, Flame, RotateCcw, UserMinus, CheckCircle2 } from 'lucide-react';
-import { TimeCalculations, AlertThresholds } from '../types';
+import { Clock, Armchair, Footprints, AlertTriangle, Flame, RotateCcw, UserMinus, CheckCircle2, WifiOff, PauseCircle } from 'lucide-react';
+import { TimeCalculations, AlertThresholds, CounterSource } from '../types';
 
 interface TimeCountersProps {
   timeStats: TimeCalculations;
@@ -11,6 +11,15 @@ interface TimeCountersProps {
   postureStatus?: number;
   nextStandReminderAt?: string | number | null;
   nextStandReminderInSec?: number | null;
+  isSimulating?: boolean;
+  isPiOnline?: boolean;
+  isTelemetryFresh?: boolean;
+  isFaceVerified?: boolean;
+  isPiCounterFresh?: boolean;
+  counterSource?: CounterSource;
+  hasTodayPiData?: boolean;
+  waitingForTodayData?: boolean;
+  lastPiSyncAt?: string | null;
 }
 
 export const TimeCounters: React.FC<TimeCountersProps> = ({
@@ -22,6 +31,15 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
   postureStatus,
   nextStandReminderAt,
   nextStandReminderInSec,
+  isSimulating = false,
+  isPiOnline = true,
+  isTelemetryFresh = true,
+  isFaceVerified = true,
+  isPiCounterFresh = false,
+  counterSource,
+  hasTodayPiData,
+  waitingForTodayData = false,
+  lastPiSyncAt = null,
 }) => {
   const {
     sittingSeconds,
@@ -30,7 +48,19 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
     badPostureSeconds,
     continuousSittingSeconds,
     continuousStandingSeconds = 0,
+    continuousBadPostureSeconds,
   } = timeStats;
+
+  const isCounterActivelyRunning =
+    isSimulating || (isPiOnline && (isPiCounterFresh || (isTelemetryFresh && isFaceVerified)));
+  const effectivePiOnline = isSimulating || isPiOnline;
+  const effectiveCanTickCountdown = isCounterActivelyRunning;
+  const effectiveHasTodayData = hasTodayPiData !== undefined ? hasTodayPiData : hasData;
+  const showDailyCounters = isSimulating
+    ? hasData
+    : (effectiveHasTodayData || waitingForTodayData || sittingSeconds > 0 || standingSeconds > 0 || movingSeconds > 0 || badPostureSeconds > 0);
+  const showContinuousCounter = isSimulating ? hasData : (effectiveHasTodayData || continuousSittingSeconds > 0);
+  const effectiveContinuousBad = continuousBadPostureSeconds ?? badPostureSeconds;
 
   const standingTargetSec = thresholds.standingTargetSec || 300;
   const standingResetSec = thresholds.standingResetSec ?? standingTargetSec;
@@ -44,16 +74,25 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    if (!isRepeatReminderEnabled || !isLongSittingActive || effectiveNextReminderAt === null || effectiveNextReminderAt === undefined) {
+    if (
+      !effectiveCanTickCountdown ||
+      !isRepeatReminderEnabled ||
+      !isLongSittingActive ||
+      effectiveNextReminderAt === null ||
+      effectiveNextReminderAt === undefined
+    ) {
       return;
     }
+    setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [isRepeatReminderEnabled, isLongSittingActive, effectiveNextReminderAt]);
+  }, [effectiveCanTickCountdown, isRepeatReminderEnabled, isLongSittingActive, effectiveNextReminderAt]);
 
   let piCountdownSeconds: number | null = null;
   if (isRepeatReminderEnabled && isLongSittingActive) {
-    if (effectiveNextReminderAt !== null && effectiveNextReminderAt !== undefined) {
+    if (typeof effectiveNextReminderInSec === 'number' && Number.isFinite(effectiveNextReminderInSec) && !effectivePiOnline) {
+      piCountdownSeconds = Math.max(0, Math.floor(effectiveNextReminderInSec));
+    } else if (effectiveNextReminderAt !== null && effectiveNextReminderAt !== undefined) {
       const targetMs =
         typeof effectiveNextReminderAt === 'number'
           ? (effectiveNextReminderAt > 1e11 ? effectiveNextReminderAt : effectiveNextReminderAt * 1000)
@@ -82,22 +121,88 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
   };
 
   // Percentages for threshold progress
-  const badPosturePercent = Math.min(100, Math.round((badPostureSeconds / Math.max(1, thresholds.incorrectPostureSec)) * 100));
+  const badPosturePercent = Math.min(100, Math.round((effectiveContinuousBad / Math.max(1, thresholds.incorrectPostureSec)) * 100));
   const continuousSittingPercent = Math.min(100, Math.round((continuousSittingSeconds / Math.max(1, thresholds.longSittingSec)) * 100));
   const standingProgressPercent = Math.min(100, Math.round((continuousStandingSeconds / Math.max(1, standingTargetSec)) * 100));
   const isStandingGoalReached = continuousStandingSeconds >= standingTargetSec;
+
+  const statusTag = !isSimulating
+    ? !isPiOnline
+      ? effectiveHasTodayData
+        ? {
+            label: 'Dữ liệu gần nhất',
+            detail: lastPiSyncAt ? `Pi ngoại tuyến • Cập nhật cuối ${lastPiSyncAt}` : 'Raspberry Pi ngoại tuyến — bộ đếm đã tạm dừng',
+            badgeClass: 'bg-amber-100 text-amber-900 border-amber-300',
+          }
+        : waitingForTodayData
+        ? {
+            label: 'Đang chờ dữ liệu hôm nay',
+            detail: 'Đã sang ngày mới (Asia/Ho_Chi_Minh) — đang chờ dữ liệu bộ đếm từ Raspberry Pi',
+            badgeClass: 'bg-slate-100 text-slate-800 border-slate-300',
+          }
+        : {
+            label: 'Đang chờ dữ liệu bộ đếm từ Raspberry Pi',
+            detail: 'Chỉ nhận thời gian đo thực tế từ Raspberry Pi 4',
+            badgeClass: 'bg-slate-100 text-slate-800 border-slate-300',
+          }
+      : !isPiCounterFresh && !isFaceVerified
+      ? {
+          label: 'Chờ xác thực khuôn mặt',
+          detail: 'Pi đang trực tuyến — bộ đếm tạm dừng cho tới khi phiên SFace được xác thực',
+          badgeClass: 'bg-sky-100 text-sky-900 border-sky-300',
+        }
+      : !isPiCounterFresh && !isTelemetryFresh
+      ? effectiveHasTodayData
+        ? {
+            label: 'Đang chờ dữ liệu mới',
+            detail: 'Gói cảm biến vượt ngưỡng độ tươi — bộ đếm tạm dừng chờ dữ liệu mới từ Pi',
+            badgeClass: 'bg-amber-100 text-amber-900 border-amber-300',
+          }
+        : {
+            label: 'Đang chờ dữ liệu mới',
+            detail: 'Pi đang trực tuyến — đang chờ gói telemetry mới để bắt đầu đếm thời gian',
+            badgeClass: 'bg-sky-100 text-sky-900 border-sky-300',
+          }
+      : !effectiveHasTodayData
+      ? {
+          label: waitingForTodayData ? 'Đang chờ dữ liệu hôm nay' : 'Đang chờ dữ liệu bộ đếm từ Raspberry Pi',
+          detail: 'Pi đang trực tuyến — chờ đồng bộ bộ đếm ngày mới từ Raspberry Pi 4',
+          badgeClass: 'bg-sky-100 text-sky-900 border-sky-300',
+        }
+      : counterSource === 'WEB_FALLBACK'
+      ? {
+          label: 'Đang đo theo telemetry Pi',
+          detail: 'Pi đang gửi dữ liệu tươi — đồng bộ thời gian thực theo phiên đã xác thực',
+          badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+        }
+      : null
+    : null;
 
   return (
     <div className="rounded-2xl glass-panel p-4 sm:p-5 lg:p-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
         <div>
-          <h2 className="text-sm sm:text-base font-extrabold text-slate-950 flex items-center gap-2">
-            <span className="w-7 h-7 rounded-lg bg-[#BAE0EC] border-[1.5px] border-slate-800 flex items-center justify-center shrink-0">
-              <Clock className="w-4 h-4 text-slate-900 shrink-0" />
-            </span>
-            <span>Thống Kê Thời Gian Hoạt Động & Chu Kỳ Đứng Ngồi</span>
-          </h2>
-          <p className="text-xs text-slate-600 font-medium mt-0.5">Tự động đếm thời gian ngồi, đứng làm việc và cảnh báo chu kỳ Sit-Stand công thái học</p>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-sm sm:text-base font-extrabold text-slate-950 flex items-center gap-2">
+              <span className="w-7 h-7 rounded-lg bg-[#BAE0EC] border-[1.5px] border-slate-800 flex items-center justify-center shrink-0">
+                <Clock className="w-4 h-4 text-slate-900 shrink-0" />
+              </span>
+              <span>Thống Kê Thời Gian Hoạt Động & Chu Kỳ Đứng Ngồi</span>
+            </h2>
+            {statusTag && (
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap ${statusTag.badgeClass}`}
+              >
+                {!effectivePiOnline && <WifiOff className="w-3 h-3 shrink-0" />}
+                <span>{statusTag.label}</span>
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-600 font-medium mt-0.5">
+            {statusTag
+              ? statusTag.detail
+              : 'Tự động đếm thời gian ngồi, đứng làm việc và cảnh báo chu kỳ Sit-Stand công thái học'}
+          </p>
         </div>
 
         <button
@@ -122,17 +227,23 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
               </span>
             </div>
             <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono text-slate-900">
-              {hasData ? formatHMS(sittingSeconds) : '--:--:--'}
+              {showDailyCounters ? formatHMS(sittingSeconds) : '--:--:--'}
             </div>
           </div>
           <div className="text-[10px] sm:text-[11px] text-slate-500 mt-2 truncate">
-            {hasData ? 'Đang ngồi làm việc' : 'Chờ phát hiện người'}
+            {!effectivePiOnline && effectiveHasTodayData
+              ? 'Dữ liệu gần nhất'
+              : waitingForTodayData && !effectiveHasTodayData
+              ? 'Đang chờ dữ liệu hôm nay'
+              : showDailyCounters
+              ? 'Đang ngồi làm việc'
+              : 'Đang chờ dữ liệu từ Pi'}
           </div>
         </div>
 
         {/* 2. Tổng thời gian ĐỨNG (Indigo) */}
         <div className={`p-3.5 sm:p-4 rounded-xl border flex flex-col justify-between transition ${
-          continuousStandingSeconds > 0 ? 'bg-indigo-50/70 border-indigo-200' : 'glass-subcard'
+          effectivePiOnline && continuousStandingSeconds > 0 ? 'bg-indigo-50/70 border-indigo-200' : 'glass-subcard'
         }`}>
           <div>
             <div className="flex items-center justify-between text-xs text-slate-500 mb-1.5">
@@ -141,18 +252,26 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
                 <span className="truncate">Thời Gian Đứng</span>
               </span>
               {continuousStandingSeconds > 0 && (
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold whitespace-nowrap">
-                  ĐANG ĐỨNG
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border font-bold whitespace-nowrap ${
+                  effectivePiOnline
+                    ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                    : 'bg-slate-100 text-slate-700 border-slate-300'
+                }`}>
+                  {effectivePiOnline ? 'ĐANG ĐỨNG' : 'TẠM DỪNG'}
                 </span>
               )}
             </div>
             <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono text-slate-900">
-              {hasData ? formatHMS(standingSeconds) : '--:--:--'}
+              {showDailyCounters ? formatHMS(standingSeconds) : '--:--:--'}
             </div>
           </div>
           <div className="text-[10px] sm:text-[11px] text-slate-500 mt-2 truncate">
-            {continuousStandingSeconds > 0
+            {!effectivePiOnline && effectiveHasTodayData
+              ? 'Dữ liệu gần nhất'
+              : continuousStandingSeconds > 0
               ? `Liên tục: ${formatMS(continuousStandingSeconds)} / ${Math.floor(standingTargetSec / 60)}p`
+              : waitingForTodayData && !effectiveHasTodayData
+              ? 'Đang chờ dữ liệu hôm nay'
               : 'Sit-Stand công thái học'}
           </div>
         </div>
@@ -167,17 +286,23 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
               </span>
             </div>
             <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono text-slate-700">
-              {hasData ? formatHMS(movingSeconds) : '--:--:--'}
+              {showDailyCounters ? formatHMS(movingSeconds) : '--:--:--'}
             </div>
           </div>
           <div className="text-[10px] sm:text-[11px] text-slate-500 mt-2 truncate">
-            {hasData ? 'Rời ghế hoặc ngoài camera' : 'Đang chờ cảm biến'}
+            {!effectivePiOnline && effectiveHasTodayData
+              ? 'Dữ liệu gần nhất'
+              : waitingForTodayData && !effectiveHasTodayData
+              ? 'Đang chờ dữ liệu hôm nay'
+              : showDailyCounters
+              ? 'Rời ghế hoặc ngoài camera'
+              : 'Đang chờ cảm biến Pi'}
           </div>
         </div>
 
         {/* 4. Thời gian sai tư thế hiện tại */}
         <div className={`p-3.5 sm:p-4 rounded-xl border transition flex flex-col justify-between ${
-          hasData && badPostureSeconds > 0 ? 'bg-rose-50/70 border-rose-200' : 'glass-subcard'
+          showDailyCounters && (effectiveContinuousBad > 0 || badPostureSeconds > 0) ? 'bg-rose-50/70 border-rose-200' : 'glass-subcard'
         }`}>
           <div>
             <div className="flex items-center justify-between text-xs text-slate-500 mb-1.5">
@@ -186,24 +311,32 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
                 <span className="truncate">Sai Tư Thế</span>
               </span>
               <span className="text-[10px] sm:text-[11px] font-mono text-slate-500 whitespace-nowrap font-medium">
-                {hasData ? `${badPostureSeconds}s/${thresholds.incorrectPostureSec}s` : '--'}
+                {showDailyCounters ? `${effectiveContinuousBad}s/${thresholds.incorrectPostureSec}s` : '--'}
               </span>
             </div>
             <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono text-rose-700">
-              {hasData ? formatMS(badPostureSeconds) : '00:00'}
+              {showDailyCounters ? formatMS(badPostureSeconds) : '--:--'}
             </div>
           </div>
           <div className="mt-2">
             <div className="tactile-progress-track">
               <div
                 className={`h-full transition-all duration-300 rounded-full ${
-                  badPosturePercent >= 100 ? 'bg-rose-600 animate-pulse' : 'bg-rose-500'
+                  badPosturePercent >= 100 && effectiveCanTickCountdown ? 'bg-rose-600 animate-pulse' : 'bg-rose-500'
                 }`}
-                style={{ width: `${badPosturePercent}%` }}
+                style={{ width: `${showDailyCounters ? badPosturePercent : 0}%` }}
               ></div>
             </div>
             <div className="text-[10px] sm:text-[11px] text-rose-700 font-bold mt-1 truncate">
-              {badPostureSeconds >= thresholds.incorrectPostureSec ? '⚠️ Đã kích hoạt chuông' : 'Tự reset khi ngồi đúng'}
+              {!effectivePiOnline && effectiveHasTodayData
+                ? 'Dữ liệu gần nhất'
+                : waitingForTodayData && !effectiveHasTodayData
+                ? 'Đang chờ dữ liệu hôm nay'
+                : !effectiveCanTickCountdown && effectiveHasTodayData
+                ? 'Đang tạm dừng'
+                : effectiveContinuousBad >= thresholds.incorrectPostureSec
+                ? '⚠️ Đã kích hoạt chuông'
+                : 'Tự reset chu kỳ khi ngồi đúng'}
             </div>
           </div>
         </div>
@@ -219,28 +352,36 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
                 <span className="truncate">Ngồi Liên Tục</span>
               </span>
               <span className="text-[10px] sm:text-[11px] font-mono text-slate-600 whitespace-nowrap font-bold">
-                {Math.floor(continuousSittingSeconds / 60)}p/{Math.floor(thresholds.longSittingSec / 60)}p
+                {showContinuousCounter ? `${Math.floor(continuousSittingSeconds / 60)}p/${Math.floor(thresholds.longSittingSec / 60)}p` : '--'}
               </span>
             </div>
             <div className="text-lg sm:text-xl lg:text-2xl font-extrabold font-mono text-amber-900">
-              {formatHMS(continuousSittingSeconds)}
+              {showContinuousCounter ? formatHMS(continuousSittingSeconds) : '--:--:--'}
             </div>
           </div>
           <div className="mt-2">
             <div className="tactile-progress-track">
               <div
                 className={`h-full transition-all duration-300 rounded-full ${
-                  isLongSittingActive || continuousSittingPercent >= 100 ? 'bg-amber-600 animate-pulse' : 'bg-amber-500'
+                  (isLongSittingActive || continuousSittingPercent >= 100) && effectivePiOnline
+                    ? 'bg-amber-600 animate-pulse'
+                    : 'bg-amber-500'
                 }`}
-                style={{ width: `${isLongSittingActive ? 100 : continuousSittingPercent}%` }}
+                style={{ width: `${showContinuousCounter ? (isLongSittingActive ? 100 : continuousSittingPercent) : 0}%` }}
               ></div>
             </div>
             <div className="text-[10px] sm:text-[11px] text-amber-800 font-bold mt-1 truncate">
-              {isLongSittingActive
+              {!effectivePiOnline && showContinuousCounter
+                ? isLongSittingActive
+                  ? 'Ngồi quá lâu (Tạm dừng đo)'
+                  : 'Dữ liệu gần nhất'
+                : isLongSittingActive
                 ? isStandingNow
                   ? 'Đang trong chu kỳ nghỉ'
                   : '🕒 Ngồi quá lâu — hãy đứng dậy'
-                : 'Đếm liên tục'}
+                : showContinuousCounter
+                ? 'Đếm liên tục'
+                : 'Đang chờ dữ liệu từ Pi'}
             </div>
           </div>
         </div>
@@ -275,10 +416,15 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
           <div>
             <div className="text-xs font-bold flex items-center gap-1.5 flex-wrap">
               <span>Chu kỳ Đứng - Ngồi (Sit-Stand Cycle):</span>
-              {continuousStandingSeconds > 0 || postureStatus === 5 ? (
+              {!effectivePiOnline && !showContinuousCounter ? (
+                <span className="text-slate-600 font-semibold">
+                  {waitingForTodayData ? 'Đang chờ dữ liệu hôm nay' : 'Đang chờ dữ liệu bộ đếm từ Raspberry Pi'}
+                </span>
+              ) : continuousStandingSeconds > 0 || postureStatus === 5 ? (
                 longSittingAlert ? (
                   <span className="text-indigo-800 font-extrabold">
                     ĐANG TRONG CHU KỲ NGHỈ ({formatMS(continuousStandingSeconds)} / {formatMS(standingResetSec)})
+                    {!effectivePiOnline ? ' • Tạm dừng' : ''}
                   </span>
                 ) : isStandingGoalReached ? (
                   <span className="text-emerald-700 font-extrabold flex items-center gap-1">
@@ -287,16 +433,25 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
                 ) : (
                   <span className="text-indigo-700 font-extrabold">
                     ĐANG ĐỨNG LÀM VIỆC ({formatMS(continuousStandingSeconds)} / {Math.floor(standingTargetSec / 60)}:00)
+                    {!effectivePiOnline ? ' • Tạm dừng' : ''}
                   </span>
                 )
               ) : isLongSittingActive ? (
-                <span className="text-amber-800 font-extrabold">NGỒI QUÁ LÂU! HÃY ĐỨNG DẬY LÀM VIỆC</span>
+                <span className="text-amber-800 font-extrabold">
+                  NGỒI QUÁ LÂU! HÃY ĐỨNG DẬY LÀM VIỆC{!effectivePiOnline ? ' (Tạm dừng đo)' : ''}
+                </span>
               ) : (
-                <span className="text-slate-600 font-medium">Đang ngồi làm việc tiêu chuẩn</span>
+                <span className="text-slate-600 font-medium">
+                  {!effectivePiOnline ? 'Dữ liệu gần nhất (Pi ngoại tuyến)' : 'Đang ngồi làm việc tiêu chuẩn'}
+                </span>
               )}
             </div>
             <p className="text-[11px] opacity-90 mt-0.5">
-              {continuousStandingSeconds > 0 || postureStatus === 5 ? (
+              {!effectivePiOnline ? (
+                isLongSittingActive && !isRepeatReminderEnabled
+                  ? 'Pi đang ngoại tuyến. Đã tắt nhắc đứng lặp lại (0s) — giữ cảnh báo ngồi lâu.'
+                  : 'Raspberry Pi ngoại tuyến — bộ đếm và đồng hồ đếm ngược đã tạm dừng ở dữ liệu gần nhất.'
+              ) : continuousStandingSeconds > 0 || postureStatus === 5 ? (
                 longSittingAlert
                   ? `Đứng liên tục đủ ${formatMS(standingResetSec)} Raspberry Pi sẽ xóa cảnh báo ngồi quá lâu và lịch nhắc.`
                   : isStandingGoalReached
@@ -315,11 +470,29 @@ export const TimeCounters: React.FC<TimeCountersProps> = ({
 
         <div className="flex flex-col sm:items-end gap-2 shrink-0">
           {/* Countdown chip from Pi data ONLY when standReminderRepeatSec > 0 and longSittingAlert is active */}
-          {isRepeatReminderEnabled && isLongSittingActive && piCountdownSeconds !== null && (
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 border border-amber-300 text-[11px] font-mono font-bold text-amber-900 whitespace-nowrap">
-              <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-              <span>Nhắc lại sau: {formatMS(piCountdownSeconds)}</span>
-            </div>
+          {isRepeatReminderEnabled && isLongSittingActive && (
+            !effectivePiOnline ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-300 text-[11px] font-bold text-slate-800 whitespace-nowrap">
+                <PauseCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>
+                  Tạm dừng — Raspberry Pi ngoại tuyến
+                  {piCountdownSeconds !== null ? ` (${formatMS(piCountdownSeconds)})` : ''}
+                </span>
+              </div>
+            ) : !effectiveCanTickCountdown ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-300 text-[11px] font-bold text-slate-800 whitespace-nowrap">
+                <PauseCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>
+                  Tạm dừng — {!isFaceVerified ? 'Chờ khuôn mặt' : 'Đang chờ dữ liệu mới'}
+                  {piCountdownSeconds !== null ? ` (${formatMS(piCountdownSeconds)})` : ''}
+                </span>
+              </div>
+            ) : piCountdownSeconds !== null ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 border border-amber-300 text-[11px] font-mono font-bold text-amber-900 whitespace-nowrap">
+                <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>Nhắc lại sau: {formatMS(piCountdownSeconds)}</span>
+              </div>
+            ) : null
           )}
 
           {/* Visual Progress Bar for Standing Goal */}

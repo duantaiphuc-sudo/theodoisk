@@ -24,7 +24,15 @@ export interface HealthTelemetry {
   userId?: string;
   faceVerified?: boolean;
   updatedAt?: string;
+  piHeartbeatAt?: string | null;
+  piTimestampValid?: boolean;
+  piSessionId?: string | null;
+  piSessionStatus?: string | null;
+  rawPostureStatus?: number;
+  rawTrackingActive?: boolean;
 }
+
+export type CounterSource = 'PI' | 'WEB_FALLBACK' | 'SIMULATION' | 'PAUSED';
 
 export type UserRole = 'admin' | 'manager' | 'employee';
 
@@ -123,6 +131,7 @@ export interface TimeCalculations {
   badPostureSeconds: number; // Thời gian sai tư thế hiện tại
   continuousSittingSeconds: number; // Thời gian ngồi liên tục
   continuousStandingSeconds: number; // Thời gian đứng liên tục trong chu kỳ Sit-Stand
+  continuousBadPostureSeconds?: number; // Thời gian sai tư thế liên tục hiện tại (reset khi ngồi đúng/đứng/rời ghế)
   nextStandReminderAt?: string | number | null;
   nextStandReminderInSec?: number | null;
 }
@@ -145,6 +154,8 @@ export interface AlertThresholds {
   standingTargetSec: number; // Mục tiêu đứng (giây)
   standingResetSec?: number; // Đứng liên tục đủ thời gian này mới reset chu kỳ ngồi
   standReminderRepeatSec?: number; // Chu kỳ nhắc đứng lại sau khi đã ngồi quá lâu (giây, mặc định 300, 0 = tắt nhắc lặp lại)
+  piOfflineTimeoutSec?: number; // Ngưỡng timeout xác định Raspberry Pi ngoại tuyến (giây, mặc định 150)
+  telemetryFreshnessSec?: number; // Ngưỡng xác định dữ liệu cảm biến còn mới để cho phép bộ đếm chạy (giây, mặc định 15)
   soundEnabled: boolean;
   voiceAlertEnabled: boolean; // Phát âm thanh giọng nói tiếng Việt nhắc nhở
   outOfZoneAlertEnabled: boolean; // Nhắc nhở bằng giọng nói khi rời ngoài vùng quan sát

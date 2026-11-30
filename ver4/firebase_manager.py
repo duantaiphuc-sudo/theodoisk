@@ -415,6 +415,76 @@ class FirebaseManager:
 
 
     # ========================================================
+    # OFFICE HEALTH TIME & SETTINGS SYNC
+    # ========================================================
+
+    def get_user_thresholds(self, uid):
+        if not uid or self.db is None:
+            return None
+        try:
+            snap = (
+                self.db.collection("users")
+                .document(str(uid))
+                .collection("preferences")
+                .document("office_health")
+                .get()
+            )
+            return snap.to_dict() if snap.exists else None
+        except Exception as e:
+            print(f"Firebase get_user_thresholds warning: {e}")
+            return None
+
+    def get_user_time_stats(self, uid):
+        if not uid or self.db is None:
+            return None
+        try:
+            snap = self.db.collection("office_health_time").document(str(uid)).get()
+            return snap.to_dict() if snap.exists else None
+        except Exception as e:
+            print(f"Firebase get_user_time_stats warning: {e}")
+            return None
+
+    def publish_time_stats(self, uid, time_snapshot, session_id=None):
+        if not uid or self.db is None or not isinstance(time_snapshot, dict):
+            return False
+        payload = dict(time_snapshot)
+        payload["uid"] = str(uid)
+        payload["deviceId"] = str(self.document_id)
+        payload["sessionId"] = session_id
+        payload["updatedAt"] = firestore.SERVER_TIMESTAMP
+        self.db.collection("office_health_time").document(str(uid)).set(payload, merge=True)
+        return True
+
+    def safe_publish_time_stats(self, uid, time_snapshot, session_id=None):
+        try:
+            return self.publish_time_stats(uid, time_snapshot, session_id=session_id)
+        except Exception as e:
+            print(f"Firebase time stats update error: {e}")
+            return False
+
+    def archive_day_time_stats(self, uid, date_key, time_snapshot):
+        if not uid or not date_key or self.db is None or not isinstance(time_snapshot, dict):
+            return False
+        try:
+            payload = dict(time_snapshot)
+            payload["uid"] = str(uid)
+            payload["deviceId"] = str(self.document_id)
+            payload["dateKey"] = str(date_key)
+            payload["archivedAt"] = firestore.SERVER_TIMESTAMP
+            (
+                self.db.collection("office_health_time")
+                .document(str(uid))
+                .collection("days")
+                .document(str(date_key))
+                .set(payload, merge=True)
+            )
+            return True
+        except Exception as e:
+            print(f"Firebase archive day warning: {e}")
+            return False
+
+
+    # ========================================================
     # CLOSE
     # ========================================================
 

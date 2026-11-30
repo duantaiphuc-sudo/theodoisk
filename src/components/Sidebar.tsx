@@ -35,6 +35,9 @@ interface SidebarProps {
   pendingTasksCount: number;
   totalLogsCount: number;
   isConnected: boolean;
+  isPiOnline?: boolean;
+  isTelemetryFresh?: boolean;
+  isFaceSessionVerified?: boolean;
   isSimulating: boolean;
   toggleSimulation: () => void;
   soundEnabled: boolean;
@@ -62,6 +65,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingTasksCount,
   totalLogsCount,
   isConnected,
+  isPiOnline,
+  isTelemetryFresh = true,
+  isFaceSessionVerified,
   isSimulating,
   toggleSimulation,
   soundEnabled,
@@ -568,45 +574,131 @@ export const Sidebar: React.FC<SidebarProps> = ({
             isExpanded ? 'p-3 space-y-2.5' : 'p-2 space-y-2 flex flex-col items-center'
           }`}
         >
-          {/* Live Connection Pill */}
+          {/* Live Connection Pill (Cloud vs Pi 4) */}
           {isExpanded ? (
-            <div className="flex items-center justify-between px-3 py-1.5 rounded-xl glass-subcard border text-xs shadow-2xs transition-all">
-              <div className="flex items-center gap-2">
-                {isConnected ? (
-                  <>
-                    <span className="relative flex h-2 w-2">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                    </span>
-                    <span className="font-semibold text-slate-800 text-[11px]">Firebase IoT</span>
-                  </>
-                ) : (
-                  <>
-                    <WifiOff className="w-3.5 h-3.5 text-rose-500" />
-                    <span className="font-semibold text-rose-700 text-[11px]">Chưa kết nối</span>
-                  </>
-                )}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between px-3 py-1.5 rounded-xl glass-subcard border text-xs shadow-2xs transition-all">
+                <div className="flex items-center gap-2 min-w-0">
+                  {isSimulating ? (
+                    <>
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                      </span>
+                      <span className="font-semibold text-amber-900 text-[11px] truncate">Giả lập Web</span>
+                    </>
+                  ) : !isConnected ? (
+                    <>
+                      <WifiOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                      <span className="font-semibold text-rose-700 text-[11px] truncate">Cloud Offline</span>
+                    </>
+                  ) : isPiOnline === false ? (
+                    <>
+                      <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span className="font-semibold text-amber-800 text-[11px] truncate">Pi 4 Ngoại tuyến</span>
+                    </>
+                  ) : isPiOnline === true && isFaceSessionVerified === false ? (
+                    <>
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
+                      </span>
+                      <span className="font-semibold text-sky-800 text-[11px] truncate">Pi 4 • Chờ khuôn mặt</span>
+                    </>
+                  ) : isPiOnline === true && isTelemetryFresh === false ? (
+                    <>
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                      </span>
+                      <span className="font-semibold text-amber-800 text-[11px] truncate">Pi 4 • Gián đoạn</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                      </span>
+                      <span className="font-semibold text-slate-800 text-[11px] truncate">
+                        {isPiOnline ? 'Pi 4 Trực tuyến' : 'Firebase IoT'}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold whitespace-nowrap ${
+                    isSimulating
+                      ? 'bg-amber-50 text-amber-800'
+                      : !isConnected
+                      ? 'bg-rose-50 text-rose-700'
+                      : isPiOnline === false
+                      ? 'bg-amber-50 text-amber-800'
+                      : isPiOnline === true && isFaceSessionVerified === false
+                      ? 'bg-sky-50 text-sky-700'
+                      : isPiOnline === true && isTelemetryFresh === false
+                      ? 'bg-amber-50 text-amber-800'
+                      : 'bg-emerald-50 text-emerald-700'
+                  }`}
+                >
+                  {isSimulating
+                    ? 'SIM'
+                    : !isConnected
+                    ? 'OFFLINE'
+                    : isPiOnline === false
+                    ? 'PI OFF'
+                    : isPiOnline === true && isFaceSessionVerified === false
+                    ? 'WAIT'
+                    : isPiOnline === true && isTelemetryFresh === false
+                    ? 'STALE'
+                    : 'LIVE'}
+                </span>
               </div>
-              <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
-                  isConnected ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
-                }`}
-              >
-                {isConnected ? 'LIVE' : 'OFFLINE'}
-              </span>
+              {!isSimulating && (
+                <div className="flex items-center justify-between px-2 text-[10px] font-medium text-slate-500">
+                  <span>Firebase Cloud:</span>
+                  <span className={isConnected ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'}>
+                    {isConnected ? 'Đã kết nối' : 'Mất kết nối'}
+                  </span>
+                </div>
+              )}
             </div>
           ) : (
             <div
-              title={isConnected ? "Firebase IoT: Trực tuyến (LIVE)" : "Firebase IoT: Chưa kết nối (OFFLINE)"}
+              title={
+                isSimulating
+                  ? 'Chế độ giả lập Web (SIM)'
+                  : !isConnected
+                  ? 'Firebase Cloud: Chưa kết nối (OFFLINE)'
+                  : isPiOnline === false
+                  ? 'Cloud OK • Raspberry Pi 4: Ngoại tuyến (PI OFF)'
+                  : isPiOnline === true && isFaceSessionVerified === false
+                  ? 'Raspberry Pi 4: Trực tuyến • Chờ xác thực khuôn mặt'
+                  : isPiOnline === true && isTelemetryFresh === false
+                  ? 'Raspberry Pi 4: Dữ liệu gián đoạn — Chờ dữ liệu mới (STALE)'
+                  : 'Raspberry Pi 4: Trực tuyến (LIVE)'
+              }
               className="w-10 h-7 rounded-lg glass-subcard border flex items-center justify-center cursor-help"
             >
-              {isConnected ? (
+              {isSimulating ? (
+                <span className="relative flex h-2.5 w-2.5">
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500"></span>
+                </span>
+              ) : !isConnected ? (
+                <WifiOff className="w-3.5 h-3.5 text-rose-500" />
+              ) : isPiOnline === false ? (
+                <WifiOff className="w-3.5 h-3.5 text-amber-600" />
+              ) : isPiOnline === true && isFaceSessionVerified === false ? (
+                <span className="relative flex h-2.5 w-2.5">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-sky-500"></span>
+                </span>
+              ) : isPiOnline === true && isTelemetryFresh === false ? (
+                <span className="relative flex h-2.5 w-2.5">
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500"></span>
+                </span>
+              ) : (
                 <span className="relative flex h-2.5 w-2.5">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
                 </span>
-              ) : (
-                <WifiOff className="w-3.5 h-3.5 text-rose-500" />
               )}
             </div>
           )}

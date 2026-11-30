@@ -11,10 +11,19 @@ import { getDatabase, ref, onValue } from 'firebase/database';
 import { getAuth } from 'firebase/auth';
 import { FirebaseConnectionConfig, HealthTelemetry } from '../types';
 import { initializeFirebaseApp, markQuotaExceeded, checkIsQuotaExceeded, getAppFirestore } from './firebase';
+import {
+  DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
+  extractPiHeartbeatMs,
+  normalizePiOfflineTimeoutSec,
+} from '../domain/piLiveness';
 
-export const TELEMETRY_STALE_THRESHOLD_SECONDS = 120;
+export const TELEMETRY_STALE_THRESHOLD_SECONDS = DEFAULT_PI_OFFLINE_TIMEOUT_SEC;
 
-export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetry {
+export function normalizeTelemetry(
+  raw: any,
+  sourceName: string,
+  timeoutSec: number = TELEMETRY_STALE_THRESHOLD_SECONDS
+): HealthTelemetry {
   const bpm = Number(raw.bpm || raw.heart_rate || raw.hr || 0);
   const spo2 = Number(raw.spo2 || raw.oxygen || raw.spO2 || 0);
 
@@ -169,29 +178,11 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
       : (postureStatus === 0 || postureStatus === 1 || postureStatus === 3 || postureStatus === 4 || postureStatus === 5 || (inZone && postureStatus !== -1))
   );
 
-  let timestampStr = new Date().toISOString();
-  let packetAgeSeconds: number | undefined = undefined;
-  const rawTime = raw.timestamp || raw.lastActive || raw.updatedAt || raw.updated_at || raw.time || raw.created_at;
-
-  if (rawTime) {
-    if (typeof rawTime === 'object' && rawTime.toDate) {
-      const d = rawTime.toDate();
-      timestampStr = d.toISOString();
-      packetAgeSeconds = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
-    } else if (typeof rawTime === 'string') {
-      timestampStr = rawTime;
-      const parsedTime = Date.parse(rawTime);
-      if (!isNaN(parsedTime)) {
-        packetAgeSeconds = Math.max(0, Math.floor((Date.now() - parsedTime) / 1000));
-      }
-    } else if (typeof rawTime === 'number') {
-      const ms = rawTime > 1e11 ? rawTime : rawTime * 1000;
-      timestampStr = new Date(ms).toISOString();
-      packetAgeSeconds = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    }
-  }
-
-  const isStale = packetAgeSeconds !== undefined && packetAgeSeconds > TELEMETRY_STALE_THRESHOLD_SECONDS;
+  const rawPiMs = extractPiHeartbeatMs(raw);
+  const effectiveTimeoutSec = normalizePiOfflineTimeoutSec(timeoutSec);
+  const timestampStr = rawPiMs !== null ? new Date(rawPiMs).toISOString() : '';
+  const packetAgeSeconds = rawPiMs !== null ? Math.max(0, Math.floor((Date.now() - rawPiMs) / 1000)) : undefined;
+  const isStale = rawPiMs === null || (packetAgeSeconds !== undefined && packetAgeSeconds > effectiveTimeoutSec);
 
   let image: string | undefined = undefined;
   const rawImage = raw.image || raw.image_base64 || raw.camera_frame || raw.frame || raw.image_url || raw.snapshot;
@@ -274,16 +265,32 @@ export function normalizeTelemetry(raw: any, sourceName: string): HealthTelemetr
     image,
     userId: (raw.userId || raw.user_id || raw.uid) ? String(raw.userId || raw.user_id || raw.uid) : undefined,
     faceVerified: Boolean(raw.face_verified || raw.faceVerified || raw.session_status === 'VERIFIED'),
+    piHeartbeatAt: timestampStr || null,
+    piTimestampValid: rawPiMs !== null,
+    piSessionId: (raw.sessionId || raw.session_id) ? String(raw.sessionId || raw.session_id) : null,
+    piSessionStatus: (raw.session_status || raw.sessionStatus || raw.status) ? String(raw.session_status || raw.sessionStatus || raw.status) : null,
+    rawPostureStatus: explicitNumericStatus !== null ? explicitNumericStatus : postureStatus,
+    rawTrackingActive: rawTracking !== undefined ? Boolean(rawTracking) : trackingActive,
   };
 }
 
 let activeTelemetryUnsub: (() => void) | null = null;
 
+export interface PiHeartbeatEvent {
+  heartbeatAtMs: number | null;
+  telemetryTimestampMs?: number | null;
+  sessionStatus?: string;
+  sessionId?: string | null;
+  source?: string;
+}
+
 export function subscribeToFirebaseTelemetry(
   config: FirebaseConnectionConfig,
   onData: (data: HealthTelemetry) => void,
   onError: (err: Error) => void,
-  targetDeviceDoc?: string
+  targetDeviceDoc?: string,
+  onPiHeartbeat?: (event: PiHeartbeatEvent) => void,
+  offlineTimeoutSec: number = TELEMETRY_STALE_THRESHOLD_SECONDS
 ): () => void {
   if (activeTelemetryUnsub) {
     activeTelemetryUnsub();
@@ -295,6 +302,8 @@ export function subscribeToFirebaseTelemetry(
     // Không có thiết bị được gán hoặc đã chạm hạn mức Firestore
     return () => {};
   }
+
+  const effectiveTimeout = normalizePiOfflineTimeoutSec(offlineTimeoutSec);
 
   try {
     const app = initializeFirebaseApp(config);
@@ -308,7 +317,9 @@ export function subscribeToFirebaseTelemetry(
         snapshot => {
           if (snapshot.exists()) {
             const raw = snapshot.val();
-            const telemetry = normalizeTelemetry(raw, 'Pi 4 - Firebase RTDB');
+            const hbMs = extractPiHeartbeatMs(raw);
+            onPiHeartbeat?.({ heartbeatAtMs: hbMs, source: 'Pi 4 - Firebase RTDB' });
+            const telemetry = normalizeTelemetry(raw, 'Pi 4 - Firebase RTDB', effectiveTimeout);
             onData(telemetry);
           }
         },
@@ -325,8 +336,104 @@ export function subscribeToFirebaseTelemetry(
       const targetCol = config.collectionName || 'devices';
       const docRef = doc(db, targetCol, effectiveDoc);
 
-      // 1. Theo dõi bản ghi phân công quyền sở hữu độc quyền của trạm (Assignment)
+      // Keep latest raw snapshots so session transitions or assignment changes don't spoof timestamps
       let assignedUid: string | null = null;
+      let sessionStatus = 'WAIT_LOGIN';
+      let sessionUid: string | null = null;
+      let sessionHeartbeatMs: number | null = null;
+      let sessionId: string | null = null;
+      let lastRawDoc: Record<string, any> | null = null;
+
+      const buildLockedTelemetry = (label: string, rawDoc: Record<string, any> | null): HealthTelemetry => {
+        const rawPiMs = extractPiHeartbeatMs(rawDoc);
+        const candidates = [rawPiMs, sessionHeartbeatMs].filter((v): v is number => v !== null && v > 0);
+        const bestPiMs = candidates.length > 0 ? Math.max(...candidates) : null;
+        const piTimestampIso = bestPiMs !== null ? new Date(bestPiMs).toISOString() : '';
+        const ageSec = bestPiMs !== null ? Math.max(0, Math.floor((Date.now() - bestPiMs) / 1000)) : undefined;
+        const isStale = bestPiMs === null || (ageSec !== undefined && ageSec > effectiveTimeout);
+
+        return {
+          bpm: 0,
+          spo2: 0,
+          postureStatus: -1,
+          postureLabel: label,
+          trackingActive: false,
+          inZone: false,
+          hasAlert: false,
+          longSittingAlert: false,
+          faceVerified: false,
+          timestamp: piTimestampIso,
+          piHeartbeatAt: piTimestampIso || null,
+          piTimestampValid: bestPiMs !== null,
+          piSessionId: sessionId,
+          piSessionStatus: sessionStatus,
+          isStale,
+          packetAgeSeconds: ageSec,
+          source: `Pi 4 - ${effectiveDoc}`,
+          confidence: 0,
+        };
+      };
+
+      const emitEvaluatedDoc = (raw: Record<string, any>) => {
+        const currentAuthUid = auth.currentUser?.uid;
+        const rawPiMs = extractPiHeartbeatMs(raw);
+        const candidates = [rawPiMs, sessionHeartbeatMs].filter((v): v is number => v !== null && v > 0);
+        const bestPiMs = candidates.length > 0 ? Math.max(...candidates) : null;
+        const rawSessionId = (raw.sessionId || raw.session_id || sessionId || null) as string | null;
+
+        // Always report genuine hardware heartbeat (even during WAIT_LOGIN or unassigned payload)
+        onPiHeartbeat?.({
+          heartbeatAtMs: bestPiMs,
+          telemetryTimestampMs: rawPiMs,
+          sessionStatus,
+          sessionId: rawSessionId,
+          source: `Pi 4 - ${effectiveDoc}`,
+        });
+
+        // A. Nếu trạm đã phân công cho UID khác -> tước quyền hiển thị sinh hiệu
+        if (assignedUid && currentAuthUid && assignedUid !== currentAuthUid) {
+          onData(buildLockedTelemetry('Thiết bị đã được phân công cho tài khoản khác', raw));
+          return;
+        }
+
+        // B. Nếu payload telemetry chỉ định cụ thể userId khác UID đăng nhập -> không nạp sinh hiệu
+        if (raw.userId && currentAuthUid && raw.userId !== currentAuthUid) {
+          return;
+        }
+
+        // C. Chỉ hiển thị dữ liệu sinh trắc học khi trạm gán đúng UID và phiên SFace đã VERIFIED
+        const isAssignedToCurrent = !assignedUid || !currentAuthUid || assignedUid === currentAuthUid;
+        const isVerifiedForCurrent =
+          sessionStatus === 'VERIFIED' && (!sessionUid || !currentAuthUid || sessionUid === currentAuthUid);
+        const isPayloadForCurrent = !raw.userId || !currentAuthUid || raw.userId === currentAuthUid;
+
+        const isVerified = isAssignedToCurrent && isVerifiedForCurrent && isPayloadForCurrent;
+
+        if (!isVerified) {
+          const label = !isAssignedToCurrent
+            ? 'Thiết bị đã được phân công cho tài khoản khác'
+            : 'Chờ xác thực khuôn mặt SFace (Chưa VERIFIED)';
+          onData(buildLockedTelemetry(label, raw));
+          return;
+        }
+
+        const telemetry = normalizeTelemetry(raw, `Pi 4 - ${effectiveDoc}`, effectiveTimeout);
+        // If session/current had a fresher Pi heartbeat than devices/{doc}, reflect the fresher heartbeat without modifying telemetry metrics
+        if (sessionHeartbeatMs !== null && (!rawPiMs || sessionHeartbeatMs > rawPiMs)) {
+          const ageSec = Math.max(0, Math.floor((Date.now() - sessionHeartbeatMs) / 1000));
+          telemetry.piHeartbeatAt = new Date(sessionHeartbeatMs).toISOString();
+          telemetry.piTimestampValid = true;
+          telemetry.packetAgeSeconds = ageSec;
+          telemetry.isStale = ageSec > effectiveTimeout;
+        }
+        telemetry.piSessionStatus = sessionStatus;
+        if (!telemetry.piSessionId && sessionId) {
+          telemetry.piSessionId = sessionId;
+        }
+        onData(telemetry);
+      };
+
+      // 1. Theo dõi bản ghi phân công quyền sở hữu độc quyền của trạm (Assignment)
       const assignmentRef = doc(db, 'devices', effectiveDoc, 'assignment', 'current');
       const unsubAssignment = onSnapshot(
         assignmentRef,
@@ -339,29 +446,16 @@ export function subscribeToFirebaseTelemetry(
           }
 
           const currentAuthUid = auth.currentUser?.uid;
-          // Nếu thiết bị đã gán cho tài khoản khác, lập tức ngắt hiển thị trên client tài khoản cũ
           if (assignedUid && currentAuthUid && assignedUid !== currentAuthUid) {
-            onData({
-              bpm: 0,
-              spo2: 0,
-              postureStatus: -1,
-              postureLabel: 'Thiết bị đã được phân công cho tài khoản khác',
-              trackingActive: false,
-              inZone: false,
-              hasAlert: false,
-              longSittingAlert: false,
-              timestamp: new Date().toISOString(),
-              source: `Pi 4 - ${effectiveDoc}`,
-              confidence: 0,
-            });
+            onData(buildLockedTelemetry('Thiết bị đã được phân công cho tài khoản khác', lastRawDoc));
+          } else if (lastRawDoc) {
+            emitEvaluatedDoc(lastRawDoc);
           }
         },
         () => {}
       );
 
-      // 2. Theo dõi trạng thái phiên xác thực khuôn mặt SFace của trạm Pi
-      let sessionStatus = 'WAIT_LOGIN';
-      let sessionUid: string | null = null;
+      // 2. Theo dõi trạng thái phiên xác thực khuôn mặt SFace của trạm Pi (bao gồm heartbeat khi WAIT_LOGIN)
       const sessionRef = doc(db, 'devices', effectiveDoc, 'session', 'current');
       const unsubSession = onSnapshot(
         sessionRef,
@@ -370,9 +464,38 @@ export function subscribeToFirebaseTelemetry(
             const sData = snap.data();
             sessionStatus = String(sData.status || 'WAIT_LOGIN');
             sessionUid = (sData.uid as string) || null;
+            sessionHeartbeatMs = extractPiHeartbeatMs(sData);
+            sessionId = sData.sessionId || sData.session_id ? String(sData.sessionId || sData.session_id) : null;
           } else {
             sessionStatus = 'WAIT_LOGIN';
             sessionUid = null;
+            sessionHeartbeatMs = null;
+            sessionId = null;
+          }
+
+          const rawDocHeartbeat = extractPiHeartbeatMs(lastRawDoc);
+          const candidates = [rawDocHeartbeat, sessionHeartbeatMs].filter((v): v is number => v !== null && v > 0);
+          const bestPiMs = candidates.length > 0 ? Math.max(...candidates) : null;
+
+          onPiHeartbeat?.({
+            heartbeatAtMs: bestPiMs,
+            telemetryTimestampMs: rawDocHeartbeat,
+            sessionStatus,
+            sessionId,
+            source: `Pi 4 - ${effectiveDoc}/session`,
+          });
+
+          if (lastRawDoc) {
+            emitEvaluatedDoc(lastRawDoc);
+          } else if (sessionHeartbeatMs !== null) {
+            onData(
+              buildLockedTelemetry(
+                sessionStatus === 'WAIT_LOGIN'
+                  ? 'Chờ xác thực khuôn mặt SFace (Chưa VERIFIED)'
+                  : 'Đang xác nhận dữ liệu trạm Pi 4',
+                null
+              )
+            );
           }
         },
         () => {}
@@ -384,64 +507,8 @@ export function subscribeToFirebaseTelemetry(
         snapshot => {
           if (snapshot.exists()) {
             const raw = snapshot.data();
-            const currentAuthUid = auth.currentUser?.uid;
-
-            // KIỂM TRA BẢO MẬT & PHÂN QUYỀN TRẠM ĐỘC QUYỀN:
-            // A. Nếu trạm đã phân công cho UID khác (ví dụ user2), tài khoản cũ (user1) bị tước quyền ngay lập tức
-            if (assignedUid && currentAuthUid && assignedUid !== currentAuthUid) {
-              onData({
-                bpm: 0,
-                spo2: 0,
-                postureStatus: -1,
-                postureLabel: 'Thiết bị đã được phân công cho tài khoản khác',
-                trackingActive: false,
-                inZone: false,
-                hasAlert: false,
-                longSittingAlert: false,
-                timestamp: new Date().toISOString(),
-                source: `Pi 4 - ${effectiveDoc}`,
-                confidence: 0,
-              });
-              return;
-            }
-
-            // B. Nếu payload telemetry chỉ định cụ thể userId khác UID đăng nhập -> không nạp
-            if (raw.userId && currentAuthUid && raw.userId !== currentAuthUid) {
-              return;
-            }
-
-            // C. Chỉ hiển thị dữ liệu sinh trắc học khi:
-            // - Trạm gán đúng cho UID này
-            // - VÀ phiên SFace xác thực cho đúng UID này
-            const isAssignedToCurrent = !assignedUid || !currentAuthUid || assignedUid === currentAuthUid;
-            const isVerifiedForCurrent = sessionStatus === 'VERIFIED' && (!sessionUid || !currentAuthUid || sessionUid === currentAuthUid);
-            const isPayloadForCurrent = !raw.userId || !currentAuthUid || raw.userId === currentAuthUid;
-
-            const isVerified = isAssignedToCurrent && isVerifiedForCurrent && isPayloadForCurrent;
-
-            if (!isVerified) {
-              const label = (!isAssignedToCurrent)
-                ? 'Thiết bị đã được phân công cho tài khoản khác'
-                : 'Chờ xác thực khuôn mặt SFace (Chưa VERIFIED)';
-              onData({
-                bpm: 0,
-                spo2: 0,
-                postureStatus: -1,
-                postureLabel: label,
-                trackingActive: false,
-                inZone: false,
-                hasAlert: false,
-                longSittingAlert: false,
-                faceVerified: false,
-                timestamp: new Date().toISOString(),
-                source: `Pi 4 - ${effectiveDoc}`,
-                confidence: 0,
-              });
-              return;
-            }
-
-            const telemetry = normalizeTelemetry(raw, `Pi 4 - ${effectiveDoc}`);
-            onData(telemetry);
+            lastRawDoc = raw;
+            emitEvaluatedDoc(raw);
           }
         },
         error => {

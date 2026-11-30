@@ -7,7 +7,8 @@ import {
   FirebaseConnectionConfig,
   AuthUser,
   UserTaskNotification,
-  MainNavTab
+  MainNavTab,
+  CounterSource
 } from './types';
 import { 
   getSavedFirebaseConfig, 
@@ -24,9 +25,27 @@ import {
   updateUserRealtimePresence,
   checkIsQuotaExceeded,
   onQuotaExceededChange,
-  initializeFirebaseApp,
-  TELEMETRY_STALE_THRESHOLD_SECONDS
+  initializeFirebaseApp
 } from './services/firebase';
+import {
+  advanceActivityTimeStats,
+  applyMidnightRolloverToTimeStats,
+  buildFallbackStorageKey,
+  clearSameDayFallbackStats,
+  computePiOnlineStatus,
+  computeTelemetryFreshness,
+  EMPTY_TIME_STATS,
+  evaluatePiTimeSnapshot,
+  extractPiHeartbeatMs,
+  getVietnamDateKey,
+  loadSameDayFallbackStats,
+  normalizePiOfflineTimeoutSec,
+  normalizeTelemetryFreshnessSec,
+  parsePiTimestampMs,
+  releaseFallbackTickLock,
+  saveSameDayFallbackStats,
+  tryAcquireFallbackTickLock,
+} from './domain/piLiveness';
 import { getFirestore, doc, onSnapshot } from 'firebase/firestore';
 import { getCurrentUser, saveCurrentUser, logout, fetchAllUsers, isUserAdmin, refreshCurrentUserClaims } from './services/authService';
 import { 
@@ -89,6 +108,7 @@ import { calculateOHPSFromLogs, mapSupabaseRowToOHPSResult } from './utils/ohpsC
 import { watchFaceSession, requestFaceAction } from './services/faceCommandService';
 import { watchDeviceAssignment, pushWebTftAlert, calculateTftStatusCode } from './services/webTftAlertService';
 import { generateSimulatedTelemetry, SimPostureScenario } from './domain/simulationGenerator';
+import { TelemetryDebugPanel, TelemetryDebugData } from './components/TelemetryDebugPanel';
 import { 
   Activity,
   AlertTriangle, 
@@ -367,35 +387,20 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         return {
-          soundEnabled: true,
-          voiceAlertEnabled: true,
-          outOfZoneAlertEnabled: true,
-          browserNotificationEnabled: true,
+          ...DEFAULT_PI_THRESHOLDS,
           ...parsed,
         };
       }
     } catch {}
     return {
-      hrMin: 50,
-      hrMax: 110,
-      spo2Min: 94,
-      biometricReminderSec: 1800,
-      incorrectPostureSec: 30,
-      longIncorrectSec: 120,
-      longSittingSec: 3600,
-      standingTargetSec: 300,
-      standingResetSec: 300,
-      standReminderRepeatSec: 300,
-      soundEnabled: true,
-      voiceAlertEnabled: true,
+      ...DEFAULT_PI_THRESHOLDS,
       outOfZoneAlertEnabled: false,
-      browserNotificationEnabled: true,
     };
   });
 
 
 
-  // 5. Live Telemetry State (Starts empty until device or simulation pushes data)
+  // 5. Live Telemetry State (Starts empty until device or simulation pushes data; never spoof Pi timestamps)
   const [telemetry, setTelemetry] = useState<HealthTelemetry>({
     bpm: 0,
     spo2: 0,
@@ -403,27 +408,78 @@ export default function App() {
     postureLabel: 'Chưa có dữ liệu',
     trackingActive: false,
     inZone: false,
-    timestamp: new Date().toISOString(),
+    timestamp: '',
+    piHeartbeatAt: null,
+    piTimestampValid: false,
+    isStale: true,
     source: 'Chờ Raspberry Pi 4...',
     confidence: 0,
   });
 
   // 7. Time Statistics State
-  const [timeStats, setTimeStats] = useState<TimeCalculations>({
-    sittingSeconds: 0,
-    standingSeconds: 0,
-    movingSeconds: 0,
-    badPostureSeconds: 0,
-    continuousSittingSeconds: 0,
-    continuousStandingSeconds: 0,
-  });
+  const [timeStats, setTimeStats] = useState<TimeCalculations>({ ...EMPTY_TIME_STATS });
+
+  // Independent Raspberry Pi 4 hardware liveness, telemetry freshness & Vietnam day rollover state
+  const [lastPiHeartbeatMs, setLastPiHeartbeatMs] = useState<number | null>(null);
+  const [lastTelemetryPacketMs, setLastTelemetryPacketMs] = useState<number | null>(null);
+  const [lastPiCounterUpdatedMs, setLastPiCounterUpdatedMs] = useState<number | null>(null);
+  const [hasAuthoritativePiTimeSource, setHasAuthoritativePiTimeSource] = useState<boolean>(false);
+  const [nowHeartbeatCheckMs, setNowHeartbeatCheckMs] = useState<number>(() => Date.now());
+  const [currentVietnamDateKey, setCurrentVietnamDateKey] = useState<string>(() => getVietnamDateKey());
+  const [hasTodayPiData, setHasTodayPiData] = useState<boolean>(false);
+  const [waitingForTodayData, setWaitingForTodayData] = useState<boolean>(false);
+  const [lastPiTimeSyncAt, setLastPiTimeSyncAt] = useState<string | null>(null);
+  const [webLongSittingAlert, setWebLongSittingAlert] = useState<boolean>(false);
+  const [lastTimerTickMs, setLastTimerTickMs] = useState<number | null>(null);
+  const [isDebugPanelOpen, setIsDebugPanelOpen] = useState<boolean>(false);
+
+  const piOfflineTimeoutSec = normalizePiOfflineTimeoutSec(thresholds.piOfflineTimeoutSec);
+  const telemetryFreshnessSec = normalizeTelemetryFreshnessSec(thresholds.telemetryFreshnessSec);
+
+  const piLiveness = useMemo(
+    () =>
+      computePiOnlineStatus({
+        lastPiTimestampMs: lastPiHeartbeatMs,
+        nowMs: nowHeartbeatCheckMs,
+        timeoutSec: piOfflineTimeoutSec,
+        isSimulating,
+      }),
+    [lastPiHeartbeatMs, nowHeartbeatCheckMs, piOfflineTimeoutSec, isSimulating]
+  );
+  const isPiOnline = piLiveness.isPiOnline;
+
+  const telemetryFreshness = useMemo(
+    () =>
+      computeTelemetryFreshness({
+        lastTelemetryMs: lastTelemetryPacketMs,
+        nowMs: nowHeartbeatCheckMs,
+        freshnessSec: telemetryFreshnessSec,
+        isSimulating,
+      }),
+    [lastTelemetryPacketMs, nowHeartbeatCheckMs, telemetryFreshnessSec, isSimulating]
+  );
+  const isTelemetryFresh = telemetryFreshness.isTelemetryFresh;
+
+  const piCounterLiveness = useMemo(
+    () =>
+      computePiOnlineStatus({
+        lastPiTimestampMs: lastPiCounterUpdatedMs,
+        nowMs: nowHeartbeatCheckMs,
+        timeoutSec: piOfflineTimeoutSec,
+        isSimulating: false,
+      }),
+    [lastPiCounterUpdatedMs, nowHeartbeatCheckMs, piOfflineTimeoutSec]
+  );
+  const isPiCounterFresh = Boolean(!isSimulating && hasAuthoritativePiTimeSource && hasTodayPiData && piCounterLiveness.isPiOnline);
+
+  const effectiveContinuousBadSeconds = timeStats.continuousBadPostureSeconds ?? timeStats.badPostureSeconds;
 
   // Tự động nâng cấp trạng thái sai tư thế kéo dài (status 3) khi bộ đếm vượt ngưỡng
   // TÁCH BIỆT hoàn toàn trạng thái tư thế (0/1/2/3/5) khỏi cờ cảnh báo ngồi quá lâu (longSittingAlert)
   const isProlongedBadPosture =
     telemetry.trackingActive &&
     (telemetry.postureStatus === 1 || telemetry.postureStatus === 3) &&
-    timeStats.badPostureSeconds >= thresholds.incorrectPostureSec;
+    effectiveContinuousBadSeconds >= thresholds.incorrectPostureSec;
 
   const [simLongSittingAlert, setSimLongSittingAlert] = useState<boolean>(false);
 
@@ -432,7 +488,11 @@ export default function App() {
     const isAbsentOrUnverified = telemetry.postureStatus === 2 || telemetry.postureStatus === -1;
     const longSittingAlert = isSimulating
       ? !isAbsentOrUnverified && (Boolean(telemetry.longSittingAlert) || simLongSittingAlert || (!isStanding && telemetry.trackingActive && timeStats.continuousSittingSeconds >= thresholds.longSittingSec))
-      : !isAbsentOrUnverified && (Boolean(telemetry.longSittingAlert) || telemetry.postureStatus === 4);
+      : !isAbsentOrUnverified && (
+          Boolean(telemetry.longSittingAlert) ||
+          telemetry.postureStatus === 4 ||
+          (!hasAuthoritativePiTimeSource && webLongSittingAlert)
+        );
 
     const baseStatus = isProlongedBadPosture ? 3 : telemetry.postureStatus;
     const baseLabel = isProlongedBadPosture
@@ -442,7 +502,7 @@ export default function App() {
       : telemetry.postureLabel;
 
     const baseWarning = isProlongedBadPosture
-      ? `Sai tư thế kéo dài ${timeStats.badPostureSeconds}s (vượt ngưỡng ${thresholds.incorrectPostureSec}s)`
+      ? `Sai tư thế kéo dài ${effectiveContinuousBadSeconds}s (vượt ngưỡng ${thresholds.incorrectPostureSec}s)`
       : telemetry.postureWarning;
 
     const repeatSec = Math.max(0, Number(thresholds.standReminderRepeatSec ?? 300));
@@ -462,11 +522,13 @@ export default function App() {
     telemetry,
     isSimulating,
     simLongSittingAlert,
+    hasAuthoritativePiTimeSource,
+    webLongSittingAlert,
     isProlongedBadPosture,
+    effectiveContinuousBadSeconds,
     thresholds.incorrectPostureSec,
     thresholds.longSittingSec,
     thresholds.standReminderRepeatSec,
-    timeStats.badPostureSeconds,
     timeStats.continuousSittingSeconds,
     timeStats.nextStandReminderAt,
     timeStats.nextStandReminderInSec,
@@ -646,7 +708,13 @@ export default function App() {
   // Mục điểm năng suất hiển thị: Chỉ tính khi CÓ dữ liệu đo đạc thực tế hôm nay
   const ohpsData = useMemo(() => {
     const hasTodayLogs = Boolean(history && history.some(l => (l.bpm > 0 || l.spo2 > 0 || l.postureStatus !== -1)));
-    const hasLiveTelemetry = Boolean(telemetry && (telemetry.bpm > 0 || telemetry.spo2 > 0) && telemetry.postureStatus !== -1);
+    const hasLiveTelemetry = Boolean(
+      telemetry &&
+        !telemetry.isStale &&
+        (isSimulating || isPiOnline) &&
+        (telemetry.bpm > 0 || telemetry.spo2 > 0) &&
+        telemetry.postureStatus !== -1
+    );
     const hasActualDataToday = hasTodayLogs || hasLiveTelemetry;
 
     // Nếu CHƯA CÓ dữ liệu đo đạc hôm nay: Trả về trạng thái Chưa có dữ liệu
@@ -696,6 +764,8 @@ export default function App() {
   const lastPostureStatusRef = useRef<number>(-1);
   const lastLongSittingAlertRef = useRef<boolean | null>(null);
   const simLongSittingAlertRef = useRef<boolean>(false);
+  const webLongSittingAlertRef = useRef<boolean>(false);
+  webLongSittingAlertRef.current = webLongSittingAlert;
   const lastUserPresenceWriteAtRef = useRef<number>(0);
   const lastUserPresenceSignatureRef = useRef<string>('');
   const lastUserPresenceVitalsRef = useRef<{ bpm: number; spo2: number }>({ bpm: 0, spo2: 0 });
@@ -720,10 +790,26 @@ export default function App() {
   const timeStatsRef = useRef(timeStats);
   timeStatsRef.current = timeStats;
   const piTimeSourceReadyRef = useRef(false);
+  const hasHydratedPiTimeRef = useRef(false);
   const lastPiTimeRef = useRef<{uid:string; day:string; sitting:number; standing:number; bad:number} | null>(null);
   const isSimulatingRef = useRef(isSimulating);
   isSimulatingRef.current = isSimulating;
+  const isPiOnlineRef = useRef(isPiOnline);
+  isPiOnlineRef.current = isPiOnline;
+  const isTelemetryFreshRef = useRef(isTelemetryFresh);
+  isTelemetryFreshRef.current = isTelemetryFresh;
+  const isPiCounterFreshRef = useRef(isPiCounterFresh);
+  isPiCounterFreshRef.current = isPiCounterFresh;
+  const lastPiHeartbeatMsRef = useRef<number | null>(lastPiHeartbeatMs);
+  lastPiHeartbeatMsRef.current = lastPiHeartbeatMs;
+  const lastTelemetryPacketMsRef = useRef<number | null>(lastTelemetryPacketMs);
+  lastTelemetryPacketMsRef.current = lastTelemetryPacketMs;
+  const currentVietnamDateKeyRef = useRef<string>(currentVietnamDateKey);
+  currentVietnamDateKeyRef.current = currentVietnamDateKey;
   const lastProcessedPacketTimestampRef = useRef<string>('');
+  const faceSessionIdRef = useRef<string | null>(null);
+  const isFaceSessionVerifiedRef = useRef<boolean>(true);
+  const tabIdRef = useRef<string>(`tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
   const [allRegisteredUsers, setAllRegisteredUsers] = useState<AuthUser[]>([]);
 
@@ -777,25 +863,136 @@ export default function App() {
     setTimeout(() => setClearNotice(null), 5000);
   };
 
-  // Pi is the source of truth for activity durations, separate from Face session.
-  // Read-only owner-scoped history is retained even when Face is WAIT_LOGIN.
+  // Pi is the authoritative source when office_health_time/{uid} is actively updated;
+  // otherwise same-day UID-scoped Web fallback restores and runs only when telemetry is fresh and face is verified.
   useEffect(() => {
     piTimeSourceReadyRef.current = false;
+    setHasAuthoritativePiTimeSource(false);
+    setLastPiCounterUpdatedMs(null);
+    hasHydratedPiTimeRef.current = false;
     lastPiTimeRef.current = null;
-    // Prevent transient display of the previous signed-in user's counters.
-    setTimeStats({sittingSeconds:0, standingSeconds:0, movingSeconds:0,
-      badPostureSeconds:0, continuousSittingSeconds:0, continuousStandingSeconds:0});
+    setHasTodayPiData(false);
+    setWaitingForTodayData(false);
+    setLastPiTimeSyncAt(null);
+    setWebLongSittingAlert(false);
+    webLongSittingAlertRef.current = false;
+
+    const uid = currentUser?.id;
     const deviceForTime = (currentUser?.deviceId || currentUser?.device || '').trim();
-    if (!currentUser?.id || !deviceForTime || isSimulating) return;
-    const uid = currentUser.id;
-    return watchPiTimeStats(uid, snap => {
-      if (!snap || snap.deviceId !== deviceForTime) return;
+    const todayKey = getVietnamDateKey();
+
+    if (!uid || !deviceForTime || isSimulating) {
+      setTimeStats({ ...EMPTY_TIME_STATS });
+      return;
+    }
+
+    const restoredFallback = loadSameDayFallbackStats(uid, deviceForTime, todayKey);
+    if (restoredFallback) {
+      setTimeStats(restoredFallback.counters);
+      setWebLongSittingAlert(Boolean(restoredFallback.longSittingAlert));
+      webLongSittingAlertRef.current = Boolean(restoredFallback.longSittingAlert);
+      setHasTodayPiData(true);
+    } else {
+      // Prevent transient display of previous signed-in user's or previous day's counters.
+      setTimeStats({ ...EMPTY_TIME_STATS });
+    }
+
+    const onStorageSync = (e: StorageEvent) => {
+      const expectedKey = buildFallbackStorageKey(uid, deviceForTime, currentVietnamDateKeyRef.current);
+      if (e.key !== expectedKey || piTimeSourceReadyRef.current) return;
+      const latest = loadSameDayFallbackStats(uid, deviceForTime, currentVietnamDateKeyRef.current);
+      if (latest) {
+        setTimeStats(latest.counters);
+        setWebLongSittingAlert(Boolean(latest.longSittingAlert));
+        webLongSittingAlertRef.current = Boolean(latest.longSittingAlert);
+        setHasTodayPiData(true);
+      }
+    };
+    window.addEventListener('storage', onStorageSync);
+
+    const unwatch = watchPiTimeStats(uid, snap => {
+      if (!snap) {
+        hasHydratedPiTimeRef.current = true;
+        if (!piTimeSourceReadyRef.current) {
+          const fallbackCheck = loadSameDayFallbackStats(uid, deviceForTime, currentVietnamDateKeyRef.current);
+          setHasTodayPiData(Boolean(fallbackCheck));
+          setWaitingForTodayData(false);
+        }
+        return;
+      }
+
+      const nowMs = Date.now();
+      const timeoutSec = normalizePiOfflineTimeoutSec(thresholdsRef.current.piOfflineTimeoutSec);
+      const validation = evaluatePiTimeSnapshot({
+        snapshotUid: snap.uid,
+        expectedUid: uid,
+        snapshotDeviceId: snap.deviceId,
+        expectedDeviceId: deviceForTime,
+        snapshotDateKey: snap.dateKey,
+        snapshotUpdatedAtMs: snap.updatedAtMs,
+        snapshotSessionId: snap.sessionId,
+        expectedSessionId: faceSessionIdRef.current,
+        nowMs,
+        offlineTimeoutSec: timeoutSec,
+      });
+
+      if (!validation.accepted) return;
+
+      if (snap.updatedAtMs !== null) {
+        setLastPiHeartbeatMs(prev => (prev === null || snap.updatedAtMs! > prev ? snap.updatedAtMs! : prev));
+        setLastPiCounterUpdatedMs(prev => (prev === null || snap.updatedAtMs! > prev ? snap.updatedAtMs! : prev));
+        setLastPiTimeSyncAt(new Date(snap.updatedAtMs).toLocaleTimeString('vi-VN'));
+      }
+
       const counters = snap.counters;
+
+      if (!validation.acceptDailyTotals) {
+        // Snapshot is from a previous day (after 00:00 Asia/Ho_Chi_Minh before Pi writes today's doc)
+        setHasTodayPiData(false);
+        setWaitingForTodayData(true);
+        piTimeSourceReadyRef.current = true;
+        setHasAuthoritativePiTimeSource(true);
+        setTimeStats(prev => ({
+          ...EMPTY_TIME_STATS,
+          continuousSittingSeconds: validation.preserveContinuousCycleFromYesterday
+            ? counters.continuousSittingSeconds
+            : prev.continuousSittingSeconds,
+          continuousStandingSeconds: validation.preserveContinuousCycleFromYesterday
+            ? counters.continuousStandingSeconds
+            : prev.continuousStandingSeconds,
+          continuousBadPostureSeconds: validation.preserveContinuousCycleFromYesterday
+            ? (counters.continuousBadPostureSeconds ?? 0)
+            : (prev.continuousBadPostureSeconds ?? 0),
+          nextStandReminderAt: validation.preserveContinuousCycleFromYesterday
+            ? (counters.nextStandReminderAt ?? null)
+            : (prev.nextStandReminderAt ?? null),
+          nextStandReminderInSec: validation.preserveContinuousCycleFromYesterday
+            ? (counters.nextStandReminderInSec ?? null)
+            : (prev.nextStandReminderInSec ?? null),
+        }));
+        hasHydratedPiTimeRef.current = true;
+        return;
+      }
+
+      piTimeSourceReadyRef.current = true;
+      setHasAuthoritativePiTimeSource(true);
+      setHasTodayPiData(true);
+      setWaitingForTodayData(false);
+
       const prev = lastPiTimeRef.current;
       const currentThresholds = thresholdsRef.current;
-      if (prev && prev.uid === uid && prev.day === snap.dateKey) {
+      const snapContinuousBad = counters.continuousBadPostureSeconds ?? counters.badPostureSeconds;
+      // Only fire notifications/audio on live transitions after hydration AND while Pi counter doc is fresh & verified
+      if (
+        hasHydratedPiTimeRef.current &&
+        validation.isPiCounterFresh &&
+        isFaceSessionVerifiedRef.current &&
+        prev &&
+        prev.uid === uid &&
+        prev.day === snap.dateKey
+      ) {
         if (prev.bad < currentThresholds.incorrectPostureSec &&
-            counters.badPostureSeconds >= currentThresholds.incorrectPostureSec) {
+            snapContinuousBad >= currentThresholds.incorrectPostureSec) {
           if (currentThresholds.soundEnabled || currentThresholds.voiceAlertEnabled)
             playErgonomicVoiceAlert('long_incorrect', {
               playChime: currentThresholds.soundEnabled,
@@ -824,14 +1021,25 @@ export default function App() {
         }
       }
       lastPiTimeRef.current = {
-        uid, day:snap.dateKey,
-        sitting:counters.continuousSittingSeconds,
-        standing:counters.continuousStandingSeconds,
-        bad:counters.badPostureSeconds,
+        uid,
+        day: snap.dateKey,
+        sitting: counters.continuousSittingSeconds,
+        standing: counters.continuousStandingSeconds,
+        bad: snapContinuousBad,
       };
-      piTimeSourceReadyRef.current = true;
-      setTimeStats(old => ({ ...old, ...counters }));
+      if (snap.longSittingAlert !== undefined) {
+        setWebLongSittingAlert(snap.longSittingAlert);
+        webLongSittingAlertRef.current = snap.longSittingAlert;
+      }
+      hasHydratedPiTimeRef.current = true;
+      setTimeStats({ ...counters });
     }, err => console.warn('[PI TIME]', err.message));
+
+    return () => {
+      window.removeEventListener('storage', onStorageSync);
+      unwatch();
+      releaseFallbackTickLock(uid, deviceForTime, tabIdRef.current);
+    };
   }, [currentUser?.id, currentUser?.deviceId, currentUser?.device, isSimulating]);
 
   // Persist history records to localStorage on every state change (strictly scoped per user)
@@ -852,10 +1060,53 @@ export default function App() {
   // Handle new incoming telemetry packet
   const handleIncomingTelemetry = useCallback((data: HealthTelemetry) => {
     // Deduplicate exact same packet repeatedly emitted by Firestore cache
-    if (data.timestamp && data.timestamp === lastProcessedPacketTimestampRef.current) {
+    const packetDedupKey = [
+      data.timestamp || '',
+      data.postureStatus,
+      data.postureLabel || '',
+      data.faceVerified ? '1' : '0',
+      data.bpm,
+      data.spo2,
+      data.longSittingAlert ? '1' : '0',
+      data.piSessionStatus || '',
+      data.piHeartbeatAt || '',
+    ].join('|');
+    if (packetDedupKey === lastProcessedPacketTimestampRef.current) {
       return;
     }
-    lastProcessedPacketTimestampRef.current = data.timestamp || '';
+    lastProcessedPacketTimestampRef.current = packetDedupKey;
+
+    const nowMs = Date.now();
+    const timeoutSec = normalizePiOfflineTimeoutSec(thresholdsRef.current.piOfflineTimeoutSec);
+    const freshnessSec = normalizeTelemetryFreshnessSec(thresholdsRef.current.telemetryFreshnessSec);
+    const packetPiMs = !isSimulatingRef.current
+      ? parsePiTimestampMs(data.piHeartbeatAt ?? data.timestamp)
+      : nowMs;
+
+    if (!isSimulatingRef.current && packetPiMs !== null) {
+      setLastPiHeartbeatMs(prev => (prev === null || packetPiMs > prev ? packetPiMs : prev));
+      if (data.piSessionStatus !== 'WAIT_LOGIN' && (data.postureStatus >= 0 || data.faceVerified || data.bpm > 0 || data.spo2 > 0 || data.trackingActive)) {
+        setLastTelemetryPacketMs(prev => (prev === null || packetPiMs > prev ? packetPiMs : prev));
+      }
+    }
+
+    const effectiveHeartbeatMs = !isSimulatingRef.current
+      ? (Math.max(packetPiMs ?? 0, lastPiHeartbeatMsRef.current ?? 0) || null)
+      : nowMs;
+
+    const packetLiveness = computePiOnlineStatus({
+      lastPiTimestampMs: effectiveHeartbeatMs,
+      nowMs,
+      timeoutSec,
+      isSimulating: isSimulatingRef.current,
+    });
+
+    const packetFreshness = computeTelemetryFreshness({
+      lastTelemetryMs: !isSimulatingRef.current ? packetPiMs : nowMs,
+      nowMs,
+      freshnessSec,
+      isSimulating: isSimulatingRef.current,
+    });
 
     // Check if this is a Camera Error packet (-1 with explicit error label; never treat face-auth wait or out-of-zone camera as error)
     const rawLabelLower = String(data.postureLabel || '').toLowerCase();
@@ -889,16 +1140,47 @@ export default function App() {
       (data.postureStatus === -1 && data.postureLabel === 'Chưa có dữ liệu' && data.bpm === 0 && data.spo2 === 0 && !data.trackingActive && !data.image);
 
     if (isExplicitlyCleared && !isCameraError) {
-      setTelemetry(data);
+      setTelemetry({ ...data, isStale: true, piTimestampValid: false });
       setHasReceivedData(false);
-      setLastUpdate(new Date().toLocaleTimeString('vi-VN'));
+      setLastUpdate(null);
+      setLastPiHeartbeatMs(null);
+      setLastTelemetryPacketMs(null);
       setIsConnected(true);
       return;
     }
 
-    setTelemetry(data);
+    // If Pi is offline OR telemetry packet exceeds freshness window in real hardware mode:
+    // Freeze display safely, NEVER replay audio/voice alerts, NEVER write history or Supabase logs!
+    if (!isSimulatingRef.current && (!packetLiveness.isPiOnline || !packetFreshness.isTelemetryFresh)) {
+      const hasMeaningfulSnapshot = Boolean(
+        data.bpm > 0 ||
+          data.spo2 > 0 ||
+          data.postureStatus >= 0 ||
+          data.image ||
+          (data.postureLabel && data.postureLabel !== 'Chưa có dữ liệu')
+      );
+      setTelemetry({
+        ...data,
+        isStale: true,
+        packetAgeSeconds: packetLiveness.ageSeconds ?? data.packetAgeSeconds,
+      });
+      setHasReceivedData(hasMeaningfulSnapshot);
+      setLastUpdate(packetPiMs !== null ? new Date(packetPiMs).toLocaleTimeString('vi-VN') : null);
+      setIsConnected(true);
+      return;
+    }
+
+    setTelemetry({
+      ...data,
+      isStale: false,
+      packetAgeSeconds: packetFreshness.ageSeconds ?? 0,
+    });
     setHasReceivedData(true);
-    setLastUpdate(new Date().toLocaleTimeString('vi-VN'));
+    setLastUpdate(
+      packetPiMs !== null
+        ? new Date(packetPiMs).toLocaleTimeString('vi-VN')
+        : null
+    );
     setIsConnected(true);
 
     // Lưu vào kho nhật ký lịch sử
@@ -906,7 +1188,7 @@ export default function App() {
 
     // Evaluate for immediate alerts (decoupled posture alerts + independent longSittingAlert)
     const currentThresholds = thresholdsRef.current;
-    const isAbsent = !isCameraError && (data.postureStatus === 2 || (data.postureStatus !== -1 && data.trackingActive === false));
+    const isAbsent = !isCameraError && (data.postureStatus === 2 || (data.postureStatus !== -1 && data.postureStatus !== 5 && data.trackingActive === false));
     const isStanding = !isCameraError && !isAbsent && (data.postureStatus === 5 || rawLabelLower.includes('đứng'));
     const isBadPosture = !isCameraError && !isAbsent && !isStanding && (data.postureStatus === 1 || data.postureStatus === 3);
     const isCorrectPosture = !isCameraError && !isAbsent && !isStanding && data.postureStatus === 0;
@@ -920,9 +1202,11 @@ export default function App() {
       data.postureStatus !== -1 &&
       (Boolean(data.longSittingAlert) ||
         data.postureStatus === 4 ||
-        (isSimulatingRef.current && simLongSittingAlertRef.current));
+        (isSimulatingRef.current && simLongSittingAlertRef.current) ||
+        (!isSimulatingRef.current && !piTimeSourceReadyRef.current && webLongSittingAlertRef.current));
 
-    const isFaceMismatch = !isFaceSessionVerified && (
+    const sessionVerifiedNow = isSimulatingRef.current || (isFaceSessionVerifiedRef.current && data.piSessionStatus !== 'WAIT_LOGIN');
+    const isFaceMismatch = !sessionVerifiedNow && (
       Boolean(data.faceVerified === false && (data.bpm > 0 || data.inZone || data.postureStatus >= 0)) ||
       Boolean(data.postureLabel && (
         rawLabelLower.includes('người lạ') ||
@@ -960,7 +1244,7 @@ export default function App() {
     const hasAlert = alertParts.length > 0;
     const alertType = alertParts.join(' • ');
 
-    if ((isFaceSessionVerified || data.faceVerified === true) && !isFaceMismatch) {
+    if ((sessionVerifiedNow || data.faceVerified === true) && !isFaceMismatch) {
       setUnauthorizedFaceAlert(null);
     }
 
@@ -1278,12 +1562,20 @@ export default function App() {
     // - Khi đổi tư thế hoặc đổi cờ longSittingAlert (dù posture_status không đổi)
     // - Khi có cảnh báo (giãn tối thiểu 3s để không ghi mỗi giây), sinh hiệu biến thiên hoặc định kỳ 5-6s
     const stateTransitioned = postureChanged || longSittingChanged;
-    const shouldSaveSupabase = activeUser && !isWaitingFaceAuth && hasValidMetrics && !isStale && (
-      stateTransitioned ||
-      (hasAlert && timeSinceLastRemote >= 3000) ||
-      metricsChanged ||
-      timeSinceLastRemote >= (isSimulated ? 6000 : 5000)
-    );
+    const shouldSaveSupabase =
+      activeUser &&
+      !isWaitingFaceAuth &&
+      sessionVerifiedNow &&
+      hasValidMetrics &&
+      !isStale &&
+      packetLiveness.isPiOnline &&
+      packetFreshness.isTelemetryFresh &&
+      (
+        stateTransitioned ||
+        (hasAlert && timeSinceLastRemote >= 3000) ||
+        metricsChanged ||
+        timeSinceLastRemote >= (isSimulated ? 6000 : 5000)
+      );
 
     if (shouldSaveSupabase) {
       lastFirebaseHistorySaveRef.current = nowTime;
@@ -1299,11 +1591,16 @@ export default function App() {
   const assignedDevice = userDevice;
 
   const [isFaceSessionVerified, setIsFaceSessionVerified] = useState<boolean>(true);
+  const [faceSessionStatus, setFaceSessionStatus] = useState<string | null>(null);
+  isFaceSessionVerifiedRef.current = isFaceSessionVerified;
 
   // Theo dõi trạng thái phiên xác thực khuôn mặt SFace thời gian thực
   useEffect(() => {
     if (!assignedDevice || isSimulating) {
       setIsFaceSessionVerified(true);
+      isFaceSessionVerifiedRef.current = true;
+      setFaceSessionStatus(isSimulating ? 'SIMULATION' : null);
+      faceSessionIdRef.current = null;
       return;
     }
     try {
@@ -1311,8 +1608,12 @@ export default function App() {
         const status = String(data?.status || 'WAIT_LOGIN');
         const reason = String(data?.reason || '');
         const rawErr = String(data?.error || '');
+        const sessId = data?.session_id ?? data?.sessionId ?? data?.assignment_id ?? null;
+        faceSessionIdRef.current = sessId ? String(sessId) : null;
+        setFaceSessionStatus(status);
         const isVerified = status === 'VERIFIED';
         setIsFaceSessionVerified(isVerified);
+        isFaceSessionVerifiedRef.current = isVerified;
 
         // KHI ĐÃ XÁC THỰC THÀNH CÔNG: TẮT NGAY LẬP TỨC MỌI CẢNH BÁO AN NINH
         if (isVerified) {
@@ -1339,6 +1640,16 @@ export default function App() {
           rawErr.toUpperCase().includes('REVERIFY');
 
         if (isAuthFailed) {
+          const sessionHbMs = extractPiHeartbeatMs(data || {});
+          const sessionLiveness = computePiOnlineStatus({
+            lastPiTimestampMs: sessionHbMs ?? lastPiHeartbeatMsRef.current,
+            timeoutSec: normalizePiOfflineTimeoutSec(thresholdsRef.current.piOfflineTimeoutSec),
+            isSimulating: false,
+          });
+          if (!sessionLiveness.isPiOnline) {
+            return;
+          }
+
           const alertMsg = (reason === 'OTHER_USER' || status === 'STRANGER')
             ? 'Phát hiện người khác đang ngồi trước trạm! Khuôn mặt không khớp với chủ tài khoản.'
             : status === 'REVERIFY_REQUIRED'
@@ -1413,15 +1724,15 @@ export default function App() {
     if (currentAssignment.uid !== currentUser.id) {
       return null;
     }
-    if (telemetry.isStale) {
-      return { status_code: 0 as const, base_posture_status: 0 as const };
+    if (!isPiOnline || !isTelemetryFresh || !isFaceSessionVerified || telemetry.isStale) {
+      return null;
     }
     const isSeated = Boolean(telemetry.trackingActive) && telemetry.postureStatus !== -1 && telemetry.postureStatus !== 2 && telemetry.postureStatus !== 5;
     const isBad = isSeated && (telemetry.postureStatus === 1 || telemetry.postureStatus === 3);
     return calculateTftStatusCode(
       isSeated,
       isBad,
-      timeStats.badPostureSeconds,
+      effectiveContinuousBadSeconds,
       timeStats.continuousSittingSeconds,
       thresholds.incorrectPostureSec,
       thresholds.longSittingSec
@@ -1432,10 +1743,13 @@ export default function App() {
     currentAssignment?.assignment_id,
     currentAssignment?.uid,
     isSimulating,
+    isPiOnline,
+    isTelemetryFresh,
+    isFaceSessionVerified,
     telemetry.isStale,
     telemetry.trackingActive,
     telemetry.postureStatus,
-    timeStats.badPostureSeconds,
+    effectiveContinuousBadSeconds,
     timeStats.continuousSittingSeconds,
     thresholds.incorrectPostureSec,
     thresholds.longSittingSec,
@@ -1640,6 +1954,14 @@ export default function App() {
   //   + Nếu không gán (rỗng): Đưa số liệu về -- và hiển thị thông báo "Tài khoản chưa được gán thiết bị".
   useEffect(() => {
     let unsubscribe: (() => void) | null = null;
+    lastProcessedPacketTimestampRef.current = '';
+
+    if (!isSimulating) {
+      lastPiHeartbeatMsRef.current = null;
+      lastTelemetryPacketMsRef.current = null;
+      setLastPiHeartbeatMs(null);
+      setLastTelemetryPacketMs(null);
+    }
 
     if (!assignedDevice) {
       setTelemetry({
@@ -1649,12 +1971,16 @@ export default function App() {
         postureLabel: 'Tài khoản chưa được gán thiết bị',
         trackingActive: false,
         inZone: false,
-        timestamp: new Date().toISOString(),
+        timestamp: '',
+        piHeartbeatAt: null,
+        piTimestampValid: false,
+        isStale: true,
         source: 'Chưa gán thiết bị',
         confidence: 0,
       });
       setHasReceivedData(false);
       setIsConnected(false);
+      setLastUpdate(null);
       return;
     }
 
@@ -1674,37 +2000,103 @@ export default function App() {
           console.warn('Firebase sync warning (fallback to active state):', err);
           setIsConnected(false);
         },
-        assignedDevice
+        assignedDevice,
+        event => {
+          setIsConnected(true);
+          if (event.heartbeatAtMs !== null) {
+            setLastPiHeartbeatMs(prev =>
+              prev === null || event.heartbeatAtMs! > prev ? event.heartbeatAtMs! : prev
+            );
+          }
+          if (
+            event.telemetryTimestampMs !== undefined &&
+            event.telemetryTimestampMs !== null &&
+            (event.sessionStatus === 'VERIFIED' || !event.sessionStatus)
+          ) {
+            setLastTelemetryPacketMs(prev =>
+              prev === null || event.telemetryTimestampMs! > prev ? event.telemetryTimestampMs! : prev
+            );
+          }
+        },
+        piOfflineTimeoutSec
       );
     }
 
     return () => {
       if (unsubscribe) unsubscribe();
     };
-  }, [assignedDevice, firebaseConfig, isSimulating, handleIncomingTelemetry]);
+  }, [assignedDevice, firebaseConfig, isSimulating, piOfflineTimeoutSec, handleIncomingTelemetry]);
 
-  // Kiểm tra định kỳ độ tươi (freshness) của gói telemetry để phát hiện kịp thời khi Pi mất kết nối / ngừng gửi
+  // Kiểm tra định kỳ heartbeat Pi 4 (150s), độ tươi telemetry (15s) & chuyển ngày 00:00 Asia/Ho_Chi_Minh
+  // Chạy ngay khi tab active lại (visibilitychange / focus) để đóng băng tức thì sau sleep/background
   useEffect(() => {
-    if (!hasReceivedData || isSimulating || !assignedDevice) return;
+    if (isSimulating) return;
 
-    const checkFreshness = () => {
-      setTelemetry(prev => {
-        if (!prev.timestamp) return prev;
-        const parsedMs = Date.parse(prev.timestamp);
-        if (isNaN(parsedMs)) return prev;
-        const ageSec = Math.max(0, Math.floor((Date.now() - parsedMs) / 1000));
-        const shouldBeStale = ageSec > TELEMETRY_STALE_THRESHOLD_SECONDS;
-        if (shouldBeStale && (!prev.isStale || Math.abs((prev.packetAgeSeconds ?? 0) - ageSec) >= 15)) {
-          return { ...prev, isStale: true, packetAgeSeconds: ageSec };
-        }
-        return prev;
+    const tickLivenessAndRollover = () => {
+      const nowMs = Date.now();
+      setNowHeartbeatCheckMs(nowMs);
+
+      const nextDateKey = getVietnamDateKey(nowMs);
+      if (nextDateKey !== currentVietnamDateKeyRef.current) {
+        currentVietnamDateKeyRef.current = nextDateKey;
+        setCurrentVietnamDateKey(nextDateKey);
+        setHasTodayPiData(false);
+        setWaitingForTodayData(true);
+        lastPiTimeRef.current = null;
+        setTimeStats(prev => {
+          const rolled = applyMidnightRolloverToTimeStats(prev);
+          const uid = currentUserRef.current?.id;
+          const dev = (currentUserRef.current?.deviceId || currentUserRef.current?.device || '').trim();
+          if (uid && dev && !piTimeSourceReadyRef.current) {
+            saveSameDayFallbackStats(uid, dev, nextDateKey, rolled, webLongSittingAlertRef.current, nowMs);
+          }
+          return rolled;
+        });
+      }
+
+      const timeoutSec = normalizePiOfflineTimeoutSec(thresholdsRef.current.piOfflineTimeoutSec);
+      const freshnessSec = normalizeTelemetryFreshnessSec(thresholdsRef.current.telemetryFreshnessSec);
+      const liveness = computePiOnlineStatus({
+        lastPiTimestampMs: lastPiHeartbeatMsRef.current,
+        nowMs,
+        timeoutSec,
+        isSimulating: false,
       });
+      const freshness = computeTelemetryFreshness({
+        lastTelemetryMs: lastTelemetryPacketMsRef.current,
+        nowMs,
+        freshnessSec,
+        isSimulating: false,
+      });
+
+      if (!liveness.isPiOnline || !freshness.isTelemetryFresh) {
+        setTelemetry(prev => {
+          if (!prev.source || prev.source === 'Chờ Raspberry Pi 4...' || prev.source === 'Chưa gán thiết bị') {
+            return prev;
+          }
+          const ageSec = liveness.ageSeconds ?? freshness.ageSeconds ?? prev.packetAgeSeconds;
+          if (prev.isStale && prev.packetAgeSeconds === ageSec) {
+            return prev;
+          }
+          return { ...prev, isStale: true, packetAgeSeconds: ageSec };
+        });
+      }
     };
 
-    checkFreshness();
-    const timer = setInterval(checkFreshness, 10000);
-    return () => clearInterval(timer);
-  }, [hasReceivedData, isSimulating, assignedDevice]);
+    const handleVisibilityOrFocus = () => {
+      tickLivenessAndRollover();
+    };
+
+    tickLivenessAndRollover();
+    const timer = window.setInterval(tickLivenessAndRollover, 5000);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [isSimulating]);
 
   // Subscribe to Supabase Realtime Telemetry (WebSocket / postgres_changes)
   useEffect(() => {
@@ -1787,21 +2179,67 @@ export default function App() {
       });
   }, [currentUser?.id]);
 
-  // Second timer loop for periodic biometric reminder + web-calculated activity times
+  // Second timer loop for periodic biometric reminder + Simulation / Guarded Web Fallback activity timers
   useEffect(() => {
     const timer = setInterval(() => {
-      // Nhắc nhở định kỳ đo nhịp tim & SpO2 (hoạt động cả khi Pi đang đồng bộ thời gian)
+      const nowMs = Date.now();
       const curTelemetry = telemetryRef.current;
       const curThresh = thresholdsRef.current;
       const bioReminderSec = Number(curThresh.biometricReminderSec ?? 1800);
+
+      // Re-evaluate freshness inline so a suddenly stopped Pi freezes within 1 second
+      const freshnessSec = normalizeTelemetryFreshnessSec(curThresh.telemetryFreshnessSec);
+      const timeoutSec = normalizePiOfflineTimeoutSec(curThresh.piOfflineTimeoutSec);
+      const livePiOnline = isSimulatingRef.current
+        ? true
+        : computePiOnlineStatus({
+            lastPiTimestampMs: lastPiHeartbeatMsRef.current,
+            nowMs,
+            timeoutSec,
+            isSimulating: false,
+          }).isPiOnline;
+      const liveTelemetryFresh = isSimulatingRef.current
+        ? true
+        : computeTelemetryFreshness({
+            lastTelemetryMs: lastTelemetryPacketMsRef.current,
+            nowMs,
+            freshnessSec,
+            isSimulating: false,
+          }).isTelemetryFresh;
+
+      const labelLower = String(curTelemetry.postureLabel || '').toLowerCase();
+      const isFaceAuthWaitLabel =
+        labelLower.includes('xác thực') ||
+        labelLower.includes('xac thuc') ||
+        labelLower.includes('verified') ||
+        labelLower.includes('đang xác nhận') ||
+        labelLower.includes('chờ');
+      const isCameraError =
+        Boolean(
+          curTelemetry.postureLabel &&
+            (labelLower.includes('lỗi') ||
+              labelLower.includes('error') ||
+              labelLower.includes('mất camera') ||
+              labelLower.includes('ngắt kết nối'))
+        ) ||
+        (curTelemetry.postureStatus === -1 &&
+          !curTelemetry.trackingActive &&
+          !isFaceAuthWaitLabel &&
+          curTelemetry.postureLabel !== 'Chưa có dữ liệu' &&
+          !curTelemetry.source?.includes('Đã xóa'));
+
+      const canMonitorLive =
+        isSimulatingRef.current ||
+        (livePiOnline && liveTelemetryFresh && isFaceSessionVerifiedRef.current && !curTelemetry.isStale && !isCameraError);
+
       const isWorkingActive =
+        canMonitorLive &&
         curTelemetry.trackingActive &&
         curTelemetry.postureStatus !== -1 &&
         curTelemetry.postureStatus !== 2;
       const isHoldingFinger = Boolean(curTelemetry.bpm > 0 || curTelemetry.spo2 > 0);
 
       if (bioReminderSec > 0 && isWorkingActive && !isHoldingFinger) {
-        const nowMs = Date.now();
         const elapsedSinceMeasure = nowMs - lastBiometricMeasureAtRef.current;
         const elapsedSinceReminder = nowMs - lastBiometricReminderRef.current;
         if (elapsedSinceMeasure >= bioReminderSec * 1000 && elapsedSinceReminder >= bioReminderSec * 1000) {
@@ -1822,94 +2260,117 @@ export default function App() {
         }
       }
 
-      setTimeStats(prev => {
-        // When connected to Pi's durable time counter, do not also advance
-        // a second, browser-only clock (which resets on Face lock/reload).
-        if (!isSimulatingRef.current && piTimeSourceReadyRef.current) return prev;
-        const current = telemetryRef.current;
-        const currentThresh = thresholdsRef.current;
+      // If Pi's office_health_time/{uid} is authoritative for this user/day, NEVER self-increment on Web
+      // (and if Pi stops updating office_health_time/{uid}, stay paused at last Pi values).
+      if (!isSimulatingRef.current && piTimeSourceReadyRef.current) {
+        return;
+      }
 
-        // Nếu chưa có dữ liệu hoặc không hoạt động theo dõi: Dừng toàn bộ bộ đếm thời gian, không tự động nhảy giây
-        const hasActiveData = current.trackingActive && current.postureStatus !== -1;
-        if (!hasActiveData) {
-          return prev;
+      const activeUid = currentUserRef.current?.id || '';
+      const activeDevice = (currentUserRef.current?.deviceId || currentUserRef.current?.device || '').trim();
+      if (!isSimulatingRef.current) {
+        if (!activeUid || !activeDevice) return;
+        const isLeader = tryAcquireFallbackTickLock(activeUid, activeDevice, tabIdRef.current, nowMs);
+        if (!isLeader) return;
+      }
+
+      const currentLongSitting = isSimulatingRef.current
+        ? simLongSittingAlertRef.current
+        : webLongSittingAlertRef.current;
+
+      const stepResult = advanceActivityTimeStats(timeStatsRef.current, curTelemetry, curThresh, {
+        isSimulating: isSimulatingRef.current,
+        isPiOnline: livePiOnline,
+        isTelemetryFresh: liveTelemetryFresh,
+        isFaceVerified: isFaceSessionVerifiedRef.current,
+        isCameraError,
+        piCounterAuthoritativeActive: !isSimulatingRef.current && piTimeSourceReadyRef.current,
+        currentLongSittingAlert: currentLongSitting,
+        nowMs,
+      });
+
+      if (!stepResult.didAdvance) {
+        return;
+      }
+
+      timeStatsRef.current = stepResult.nextStats;
+      setTimeStats(stepResult.nextStats);
+      setLastTimerTickMs(nowMs);
+      setHasTodayPiData(true);
+      setWaitingForTodayData(false);
+
+      const targetStandingSec = curThresh.standingTargetSec || 300;
+      const targetStandingMin = Math.max(1, Math.round(targetStandingSec / 60));
+
+      let nextLongSitting = currentLongSitting;
+      if (stepResult.shouldSetLongSittingAlert) {
+        nextLongSitting = true;
+        if (isSimulatingRef.current) {
+          simLongSittingAlertRef.current = true;
+          setSimLongSittingAlert(true);
+        } else {
+          webLongSittingAlertRef.current = true;
+          setWebLongSittingAlert(true);
         }
-
-        // In seat / active
-        const isStanding = current.trackingActive && current.postureStatus === 5;
-        const isSeated = current.trackingActive && current.postureStatus !== 2 && current.postureStatus !== -1 && current.postureStatus !== 5;
-        const isMoving = current.trackingActive && (current.postureStatus === 2 || !current.inZone);
-        const isBad = isSeated && (current.postureStatus === 1 || current.postureStatus === 3);
-
-        const newBad = isBad ? prev.badPostureSeconds + 1 : 0;
-        const newSitting = isSeated ? prev.sittingSeconds + 1 : prev.sittingSeconds;
-        const newStanding = isStanding ? (prev.standingSeconds || 0) + 1 : (prev.standingSeconds || 0);
-        const newMoving = isMoving ? prev.movingSeconds + 1 : prev.movingSeconds;
-        const newContinuous = isSeated ? prev.continuousSittingSeconds + 1 : 0;
-        const newContinuousStanding = isStanding ? (prev.continuousStandingSeconds || 0) + 1 : 0;
-
-        const targetStandingSec = currentThresh.standingTargetSec || 300;
-        const resetStandingSec = currentThresh.standingResetSec ?? targetStandingSec;
-        const targetStandingMin = Math.max(1, Math.round(targetStandingSec / 60));
-
-        if (isSeated && newContinuous >= currentThresh.longSittingSec && currentThresh.longSittingSec > 0) {
-          if (!simLongSittingAlertRef.current) {
-            simLongSittingAlertRef.current = true;
-            setSimLongSittingAlert(true);
-          }
-        } else if (isStanding && newContinuousStanding >= resetStandingSec && simLongSittingAlertRef.current) {
+      } else if (stepResult.shouldClearLongSittingAlert) {
+        nextLongSitting = false;
+        if (isSimulatingRef.current) {
           simLongSittingAlertRef.current = false;
           setSimLongSittingAlert(false);
+        } else {
+          webLongSittingAlertRef.current = false;
+          setWebLongSittingAlert(false);
         }
+      }
 
-        // 1. Trigger chime & voice alert if crossing bad posture limit
-        if (newBad === currentThresh.incorrectPostureSec && (currentThresh.soundEnabled || currentThresh.voiceAlertEnabled)) {
-          playErgonomicVoiceAlert('long_incorrect', {
-            playChime: currentThresh.soundEnabled,
-            playVoice: currentThresh.voiceAlertEnabled,
+      if (stepResult.reachedBadPostureThreshold && (curThresh.soundEnabled || curThresh.voiceAlertEnabled)) {
+        playErgonomicVoiceAlert('long_incorrect', {
+          playChime: curThresh.soundEnabled,
+          playVoice: curThresh.voiceAlertEnabled,
+        });
+      } else if (
+        stepResult.reachedLongSittingThreshold &&
+        (curThresh.soundEnabled || curThresh.voiceAlertEnabled)
+      ) {
+        playErgonomicVoiceAlert('long_sitting', {
+          playChime: curThresh.soundEnabled,
+          playVoice: curThresh.voiceAlertEnabled,
+        });
+        if (curThresh.browserNotificationEnabled) {
+          notificationManager.sendNotification({
+            title: '⏰ Hãy đứng dậy làm việc!',
+            body: `Bạn đã ngồi liên tục ${Math.floor(curThresh.longSittingSec / 60)} phút. Khuyến nghị đứng dậy làm việc trong ${targetStandingMin} phút nhé!`,
+            tag: 'sit_to_stand_alert',
+            requireInteraction: true,
           });
         }
-        // 2. Trigger sit-to-stand prompt ONLY in Simulation mode when continuous sitting reaches threshold
-        else if (isSimulatingRef.current && newContinuous === currentThresh.longSittingSec && (currentThresh.soundEnabled || currentThresh.voiceAlertEnabled)) {
-          playErgonomicVoiceAlert('long_sitting', {
-            playChime: currentThresh.soundEnabled,
-            playVoice: currentThresh.voiceAlertEnabled,
+      } else if (
+        stepResult.reachedStandingGoalThreshold &&
+        (curThresh.soundEnabled || curThresh.voiceAlertEnabled)
+      ) {
+        playErgonomicVoiceAlert('standing_goal_reached', {
+          playChime: curThresh.soundEnabled,
+          playVoice: curThresh.voiceAlertEnabled,
+        });
+        if (curThresh.browserNotificationEnabled) {
+          notificationManager.sendNotification({
+            title: '🎉 Hoàn thành mục tiêu đứng!',
+            body: `Bạn đã đứng đủ ${targetStandingMin} phút. Cột sống đã được giải phóng áp lực, bạn có thể ngồi xuống tiếp tục làm việc!`,
+            tag: 'standing_goal_reached',
           });
-
-          if (currentThresh.browserNotificationEnabled) {
-            notificationManager.sendNotification({
-              title: '⏰ Hãy đứng dậy làm việc!',
-              body: `Bạn đã ngồi liên tục ${Math.floor(currentThresh.longSittingSec / 60)} phút. Khuyến nghị đứng dậy làm việc trong ${targetStandingMin} phút nhé!`,
-              tag: 'sit_to_stand_alert',
-              requireInteraction: true
-            });
-          }
         }
-        // 3. Trigger standing goal reached notification when user stood for the target duration
-        else if (newContinuousStanding === targetStandingSec && (currentThresh.soundEnabled || currentThresh.voiceAlertEnabled)) {
-          playErgonomicVoiceAlert('standing_goal_reached', {
-            playChime: currentThresh.soundEnabled,
-            playVoice: currentThresh.voiceAlertEnabled,
-          });
+      }
 
-          if (currentThresh.browserNotificationEnabled) {
-            notificationManager.sendNotification({
-              title: '🎉 Hoàn thành mục tiêu đứng!',
-              body: `Bạn đã đứng đủ ${targetStandingMin} phút. Cột sống đã được giải phóng áp lực, bạn có thể ngồi xuống tiếp tục làm việc!`,
-              tag: 'standing_goal_reached'
-            });
-          }
-        }
-
-        return {
-          sittingSeconds: newSitting,
-          standingSeconds: newStanding,
-          movingSeconds: newMoving,
-          badPostureSeconds: newBad,
-          continuousSittingSeconds: newContinuous,
-          continuousStandingSeconds: newContinuousStanding,
-        };
-      });
+      if (!isSimulatingRef.current && activeUid && activeDevice) {
+        saveSameDayFallbackStats(
+          activeUid,
+          activeDevice,
+          currentVietnamDateKeyRef.current,
+          stepResult.nextStats,
+          nextLongSitting,
+          nowMs
+        );
+      }
     }, 1000);
 
     return () => clearInterval(timer);
@@ -1918,10 +2379,13 @@ export default function App() {
   // Simulation mode (generates realistic Raspberry Pi 4 sensor fluctuations)
   useEffect(() => {
     if (!isSimulating) {
+      simLongSittingAlertRef.current = false;
+      setSimLongSittingAlert(false);
       setTelemetry(prev => {
         if (prev.source?.includes('Giả Lập') || prev.source?.includes('Simulated')) {
           setHasReceivedData(false);
           setLastUpdate(null);
+          setTimeStats({ ...EMPTY_TIME_STATS });
           return {
             bpm: 0,
             spo2: 0,
@@ -1929,7 +2393,10 @@ export default function App() {
             postureLabel: 'Chưa có dữ liệu',
             trackingActive: false,
             inZone: false,
-            timestamp: new Date().toISOString(),
+            timestamp: '',
+            piHeartbeatAt: null,
+            piTimestampValid: false,
+            isStale: true,
             source: 'Chờ Raspberry Pi 4...',
             confidence: 0,
           };
@@ -1965,7 +2432,7 @@ export default function App() {
   useEffect(() => {
     if (!currentUser?.id || !firebaseConfig.autoConnect || checkIsQuotaExceeded()) return;
 
-    const isTelemetryStale = Boolean(telemetry.isStale);
+    const isTelemetryStale = Boolean(telemetry.isStale) || (!isSimulating && !isPiOnline);
     const presenceLabelLower = String(telemetry.postureLabel || '').toLowerCase();
     const isPresenceFaceWait =
       presenceLabelLower.includes('xác thực') ||
@@ -2134,25 +2601,31 @@ export default function App() {
     thresholds.hrMin,
     thresholds.hrMax,
     isSimulating,
+    isPiOnline,
   ]);
 
   const handleResetTimers = () => {
     simLongSittingAlertRef.current = false;
     setSimLongSittingAlert(false);
-    setTimeStats({
-      sittingSeconds: 0,
-      standingSeconds: 0,
-      movingSeconds: 0,
-      badPostureSeconds: 0,
-      continuousSittingSeconds: 0,
-      continuousStandingSeconds: 0,
-    });
+    webLongSittingAlertRef.current = false;
+    setWebLongSittingAlert(false);
+    lastPiTimeRef.current = null;
+    setTimeStats({ ...EMPTY_TIME_STATS });
+    const uid = currentUserRef.current?.id;
+    const dev = (currentUserRef.current?.deviceId || currentUserRef.current?.device || '').trim();
+    if (uid && dev) {
+      clearSameDayFallbackStats(uid, dev, currentVietnamDateKeyRef.current);
+    }
   };
 
   const handleClearFirebaseData = async () => {
     setIsClearingFirebase(true);
     try {
       await clearFirebaseTelemetry(firebaseConfig);
+      lastProcessedPacketTimestampRef.current = '';
+      lastPiHeartbeatMsRef.current = null;
+      setLastPiHeartbeatMs(null);
+      setLastUpdate(null);
       setTelemetry({
         bpm: 0,
         spo2: 0,
@@ -2160,7 +2633,10 @@ export default function App() {
         postureLabel: 'Chưa có dữ liệu',
         trackingActive: false,
         inZone: false,
-        timestamp: new Date().toISOString(),
+        timestamp: '',
+        piHeartbeatAt: null,
+        piTimestampValid: false,
+        isStale: true,
         source: 'Chờ Raspberry Pi 4...',
         confidence: 0,
       });
@@ -2545,6 +3021,8 @@ export default function App() {
         pendingTasksCount={pendingTasksCount}
         totalLogsCount={history.length}
         isConnected={isConnected}
+        isPiOnline={isPiOnline}
+        isFaceSessionVerified={isFaceSessionVerified}
         isSimulating={isSimulating}
         toggleSimulation={() => setIsSimulating(!isSimulating)}
         soundEnabled={thresholds.soundEnabled}
@@ -2576,6 +3054,8 @@ export default function App() {
           onOpenMobileMenu={() => setMobileSidebarOpen(true)}
           currentUser={currentUser}
           isConnected={isConnected}
+          isPiOnline={isPiOnline}
+          isFaceSessionVerified={isFaceSessionVerified}
           isSimulating={isSimulating}
           toggleSimulation={() => setIsSimulating(!isSimulating)}
           soundEnabled={thresholds.soundEnabled}
@@ -2676,6 +3156,7 @@ export default function App() {
             <div className="space-y-4 sm:space-y-6">
               {/* Banner when Firebase has data from previous sessions or stale data */}
               {hasReceivedData && !isSimulating && (() => {
+                const isOfflineSnapshot = !isPiOnline || Boolean(telemetry.isStale);
                 const isTelemetryCameraError = 
                   (telemetry.postureStatus === -1 && telemetry.trackingActive === false && telemetry.postureLabel !== 'Chưa có dữ liệu') ||
                   Boolean(telemetry.postureLabel && (
@@ -2687,7 +3168,7 @@ export default function App() {
 
                 return (
                   <div className={`flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl border-2 border-slate-800 shadow-[0_4px_0_#1E293B] text-xs transition-all ${
-                    telemetry.isStale
+                    isOfflineSnapshot
                       ? 'bg-[#FDE68A]/55 text-slate-900'
                       : isTelemetryCameraError
                       ? 'bg-[#FBC2C8]/55 text-slate-900'
@@ -2695,13 +3176,13 @@ export default function App() {
                   }`}>
                     <div className="flex items-center gap-3">
                       <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border-[1.5px] border-slate-800 shadow-[0_2px_0_#1E293B] ${
-                        telemetry.isStale 
+                        isOfflineSnapshot 
                           ? 'bg-[#FDE68A] text-slate-900'
                           : isTelemetryCameraError
                           ? 'bg-[#FBC2C8] text-slate-900'
                           : 'bg-[#BAE0EC] text-slate-900'
                       }`}>
-                        {telemetry.isStale ? (
+                        {isOfflineSnapshot ? (
                           <AlertTriangle className="w-4 h-4 text-slate-900" />
                         ) : isTelemetryCameraError ? (
                           <CameraOff className="w-4 h-4 text-slate-900 animate-pulse" />
@@ -2712,32 +3193,34 @@ export default function App() {
                       <div>
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
-                            {telemetry.isStale 
-                              ? 'Bản Ghi Lưu Trên Firebase' 
+                            {isOfflineSnapshot 
+                              ? 'Bản Ghi Gần Nhất Trên Firebase (Pi Ngoại Tuyến)' 
                               : isTelemetryCameraError 
                               ? 'Cảnh Báo: Camera Đang Ngắt Kết Nối' 
-                              : 'Dữ Liệu Trực Tuyến Từ Firebase'}
+                              : 'Dữ Liệu Trực Tuyến Từ Raspberry Pi 4'}
                           </span>
                           <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border border-slate-800 whitespace-nowrap ${
-                            telemetry.isStale
+                            isOfflineSnapshot
                               ? 'bg-[#FDE68A] text-slate-900'
                               : isTelemetryCameraError
                               ? 'bg-[#FBC2C8] text-slate-900'
                               : 'bg-[#B2F5BE] text-slate-900'
                           }`}>
-                            {telemetry.isStale 
-                              ? '⚠️ Bản ghi cũ (Pi 4 Offline)' 
+                            {isOfflineSnapshot 
+                              ? '⚠️ Pi 4 Ngoại tuyến — Đã tạm dừng bộ đếm' 
                               : isTelemetryCameraError 
                               ? '⚠️ Lỗi USB Camera' 
+                              : isFaceSessionVerified === false
+                              ? 'Pi 4 Trực tuyến • Chờ khuôn mặt'
                               : 'Trực tuyến'}
                           </span>
                         </div>
                         <p className="text-xs text-slate-800 font-medium mt-1 leading-relaxed">
-                          {telemetry.isStale
-                            ? `Dữ liệu (${telemetry.bpm} bpm, ${telemetry.spo2}% SpO₂) là bản ghi trước đó từ devices/${firebaseConfig.documentId || 'pi4_node_1'}. Bấm nút bên cạnh để đưa màn hình về trạng thái chờ rỗng (--).`
+                          {isOfflineSnapshot
+                            ? `Chưa nhận heartbeat mới từ devices/${assignedDevice || firebaseConfig.documentId || 'pi4_node_1'} trong ${piOfflineTimeoutSec}s. Bộ đếm thời gian và cảnh báo trên Web đã được đóng băng để tránh sai lệch.`
                             : isTelemetryCameraError
                             ? `Raspberry Pi 4 đang trực tuyến và phát hiện ngắt kết nối Camera USB. Luồng sinh trắc học MAX30102 vẫn hoạt động bình thường. Hãy kiểm tra lại dây cáp Camera trên Pi 4.`
-                            : `Đồng bộ từ document "${firebaseConfig.documentId || 'pi4_node_1'}". Cập nhật lúc ${lastUpdate}.`}
+                            : `Đồng bộ từ document "${assignedDevice || firebaseConfig.documentId || 'pi4_node_1'}".${lastUpdate ? ` Cập nhật lúc ${lastUpdate}.` : ''}`}
                         </p>
                       </div>
                     </div>
@@ -3128,18 +3611,89 @@ export default function App() {
               </div>
 
               {/* 4. Activity Timers (Sitting, Moving, Bad Posture, Continuous) */}
-              <div className={`w-full ${mobileActiveTab !== 'all' && mobileActiveTab !== 'timers' ? 'hidden sm:block' : 'block'}`}>
-                <TimeCounters
-                  timeStats={timeStats}
-                  thresholds={thresholds}
-                  onResetTimers={handleResetTimers}
-                  hasData={hasReceivedData}
-                  longSittingAlert={Boolean(effectiveTelemetry.longSittingAlert)}
-                  postureStatus={effectiveTelemetry.postureStatus}
-                  nextStandReminderAt={effectiveTelemetry.nextStandReminderAt}
-                  nextStandReminderInSec={effectiveTelemetry.nextStandReminderInSec}
-                />
-              </div>
+              {(() => {
+                const counterSourceValue: CounterSource = isSimulating
+                  ? 'SIMULATION'
+                  : hasAuthoritativePiTimeSource
+                  ? isPiCounterFresh && isPiOnline
+                    ? 'PI'
+                    : 'PAUSED'
+                  : isPiOnline && isTelemetryFresh && isFaceSessionVerified && !telemetry.isStale
+                  ? 'WEB_FALLBACK'
+                  : 'PAUSED';
+
+                const pauseReasonValue =
+                  counterSourceValue !== 'PAUSED'
+                    ? null
+                    : !isPiOnline
+                    ? `Pi ngoại tuyến (quá ${piOfflineTimeoutSec}s chưa có heartbeat)`
+                    : hasAuthoritativePiTimeSource && !isPiCounterFresh
+                    ? 'office_health_time/{uid} từ Pi chưa cập nhật mới'
+                    : !isFaceSessionVerified
+                    ? `Chờ xác thực khuôn mặt (${faceSessionStatus || 'WAIT_LOGIN'})`
+                    : !isTelemetryFresh || telemetry.isStale
+                    ? `Gói telemetry cũ quá ${telemetryFreshnessSec}s`
+                    : telemetry.postureStatus === -1
+                    ? 'Trạng thái tư thế đang -1 (chờ xác nhận / lỗi camera)'
+                    : null;
+
+                const debugPanelData: TelemetryDebugData = {
+                  uid: currentUser?.id || null,
+                  assignedDevice: assignedDevice || null,
+                  isFirebaseConnected: isConnected,
+                  isSimulating,
+                  isPiOnline,
+                  isTelemetryFresh,
+                  isFaceVerified: isFaceSessionVerified,
+                  faceSessionStatus,
+                  isPiCounterFresh,
+                  counterSource: counterSourceValue,
+                  piOfflineTimeoutSec,
+                  telemetryFreshnessSec,
+                  lastPiHeartbeatMs,
+                  lastTelemetryPacketMs,
+                  lastPiCounterUpdatedMs,
+                  docPath: assignedDevice ? `devices/${assignedDevice}` : 'unassigned',
+                  rawPostureStatus: telemetry.rawPostureStatus ?? telemetry.postureStatus,
+                  normalizedPostureStatus: telemetry.postureStatus,
+                  rawTrackingActive: telemetry.rawTrackingActive ?? telemetry.trackingActive,
+                  normalizedTrackingActive: telemetry.trackingActive,
+                  inZone: telemetry.inZone,
+                  longSittingAlert: Boolean(effectiveTelemetry.longSittingAlert),
+                  currentVietnamDateKey,
+                  lastTimerTickMs,
+                  pauseReason: pauseReasonValue,
+                };
+
+                return (
+                  <div className={`w-full space-y-4 ${mobileActiveTab !== 'all' && mobileActiveTab !== 'timers' ? 'hidden sm:block' : 'block'}`}>
+                    <TimeCounters
+                      timeStats={timeStats}
+                      thresholds={thresholds}
+                      onResetTimers={handleResetTimers}
+                      hasData={hasReceivedData}
+                      longSittingAlert={Boolean(effectiveTelemetry.longSittingAlert)}
+                      postureStatus={effectiveTelemetry.postureStatus}
+                      nextStandReminderAt={effectiveTelemetry.nextStandReminderAt}
+                      nextStandReminderInSec={effectiveTelemetry.nextStandReminderInSec}
+                      isSimulating={isSimulating}
+                      isPiOnline={isPiOnline}
+                      isTelemetryFresh={isTelemetryFresh}
+                      isFaceVerified={isFaceSessionVerified}
+                      isPiCounterFresh={isPiCounterFresh}
+                      counterSource={counterSourceValue}
+                      hasTodayPiData={hasTodayPiData}
+                      waitingForTodayData={waitingForTodayData}
+                      lastPiSyncAt={lastPiTimeSyncAt ?? lastUpdate}
+                    />
+                    <TelemetryDebugPanel
+                      data={debugPanelData}
+                      isOpen={isDebugPanelOpen}
+                      onToggle={() => setIsDebugPanelOpen(prev => !prev)}
+                    />
+                  </div>
+                );
+              })()}
 
               {/* 5. Quick Access Card to AI Prediction & Data Exploitation Hub */}
               <div className="p-4 sm:p-5 rounded-2xl glass-panel flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">

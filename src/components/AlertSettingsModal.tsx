@@ -41,6 +41,16 @@ import {
   fetchPiSettingsWithMeta,
   PiSettingsServerMeta,
 } from '../services/piSettingsService';
+import {
+  DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
+  DEFAULT_TELEMETRY_FRESHNESS_SEC,
+  MAX_PI_OFFLINE_TIMEOUT_SEC,
+  MAX_TELEMETRY_FRESHNESS_SEC,
+  MIN_PI_OFFLINE_TIMEOUT_SEC,
+  MIN_TELEMETRY_FRESHNESS_SEC,
+  normalizePiOfflineTimeoutSec,
+  normalizeTelemetryFreshnessSec,
+} from '../domain/piLiveness';
 import { calculateAdaptiveThresholds } from '../utils/adaptiveThresholds';
 
 interface AlertSettingsModalProps {
@@ -352,6 +362,9 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
           : Math.max(Number(local.incorrectPostureSec || 10) * 2, 60)
       );
 
+      const piOfflineTimeout = normalizePiOfflineTimeoutSec(local.piOfflineTimeoutSec);
+      const telemetryFreshness = normalizeTelemetryFreshnessSec(local.telemetryFreshnessSec);
+
       const payload: AlertThresholds = {
         ...local,
         incorrectPostureSec: Number(local.incorrectPostureSec || 0),
@@ -361,6 +374,8 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
         standingResetSec: standReset,
         standReminderRepeatSec: standRepeat,
         biometricReminderSec: bioReminder,
+        piOfflineTimeoutSec: piOfflineTimeout,
+        telemetryFreshnessSec: telemetryFreshness,
         hrMin: Number(local.hrMin || 0),
         hrMax: Number(local.hrMax || 0),
         spo2Min: Number(local.spo2Min || 0),
@@ -730,6 +745,70 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
 
             <p className="text-[11px] text-slate-600 leading-relaxed">
               * Khi đứng ít hơn số giây reset, chu kỳ ngồi chỉ tạm dừng; đứng đủ thời gian reset mới xóa cảnh báo ngồi lâu. Nhắc đứng lại (mặc định 300s) là chu kỳ Pi 4 nhắc đứng lặp lại sau khi đã ngồi quá lâu; nhập <strong className="font-mono text-slate-800">0</strong> để tắt nhắc lặp (vẫn cảnh báo lần đầu khi đạt ngưỡng ngồi lâu).
+            </p>
+          </div>
+
+          {/* Nhóm 3.5: Giám sát Heartbeat & Ngưỡng mất kết nối Raspberry Pi 4 */}
+          <div className="p-3.5 rounded-xl bg-[#FAF7F0] border-[1.5px] border-slate-800 shadow-[0_2px_0_#1E293B] space-y-2.5">
+            <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 border border-slate-800"></span>
+              <span>4. Giám sát Heartbeat Raspberry Pi 4</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
+              <div className="flex flex-col justify-between p-2.5 rounded-xl bg-white border-[1.5px] border-slate-800">
+                <label className="flex items-center gap-1 text-slate-900 font-bold mb-1.5 text-[11px] whitespace-nowrap">
+                  <Radio className="w-3 h-3 text-sky-700 shrink-0" />
+                  <span>Ngưỡng mất kết nối Pi (giây)</span>
+                </label>
+                <input
+                  type="number"
+                  min={MIN_PI_OFFLINE_TIMEOUT_SEC}
+                  max={MAX_PI_OFFLINE_TIMEOUT_SEC}
+                  value={local.piOfflineTimeoutSec ?? DEFAULT_PI_OFFLINE_TIMEOUT_SEC}
+                  onChange={e =>
+                    setLocal({
+                      ...local,
+                      piOfflineTimeoutSec: e.target.value === '' ? ('' as any) : Math.max(0, Math.round(Number(e.target.value))),
+                    })
+                  }
+                  className="w-full h-9 px-3 rounded-lg bg-[#FDFBF7] border-[1.5px] border-slate-800 text-slate-900 font-mono font-bold text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white transition"
+                  placeholder={String(DEFAULT_PI_OFFLINE_TIMEOUT_SEC)}
+                />
+                <span className="text-[10px] text-sky-900 font-bold mt-1.5 block whitespace-nowrap">
+                  Mặc định {DEFAULT_PI_OFFLINE_TIMEOUT_SEC}s ({formatDurationHint(local.piOfflineTimeoutSec ?? DEFAULT_PI_OFFLINE_TIMEOUT_SEC)})
+                </span>
+              </div>
+
+              <div className="flex flex-col justify-between p-2.5 rounded-xl bg-white border-[1.5px] border-slate-800">
+                <label className="flex items-center gap-1 text-slate-900 font-bold mb-1.5 text-[11px] whitespace-nowrap">
+                  <Clock className="w-3 h-3 text-emerald-700 shrink-0" />
+                  <span>Độ tươi dữ liệu cảm biến (giây)</span>
+                </label>
+                <input
+                  type="number"
+                  min={MIN_TELEMETRY_FRESHNESS_SEC}
+                  max={MAX_TELEMETRY_FRESHNESS_SEC}
+                  value={local.telemetryFreshnessSec ?? DEFAULT_TELEMETRY_FRESHNESS_SEC}
+                  onChange={e =>
+                    setLocal({
+                      ...local,
+                      telemetryFreshnessSec: e.target.value === '' ? ('' as any) : Math.max(0, Math.round(Number(e.target.value))),
+                    })
+                  }
+                  className="w-full h-9 px-3 rounded-lg bg-[#FDFBF7] border-[1.5px] border-slate-800 text-slate-900 font-mono font-bold text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white transition"
+                  placeholder={String(DEFAULT_TELEMETRY_FRESHNESS_SEC)}
+                />
+                <span className="text-[10px] text-emerald-900 font-bold mt-1.5 block whitespace-nowrap">
+                  Mặc định {DEFAULT_TELEMETRY_FRESHNESS_SEC}s (dừng bộ đếm nếu gói cũ)
+                </span>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-700 leading-relaxed">
+              • <strong className="text-slate-900">Ngưỡng mất kết nối Pi ({DEFAULT_PI_OFFLINE_TIMEOUT_SEC}s):</strong> dùng cho chu kỳ heartbeat ~60s từ Pi 4; quá ngưỡng này hệ thống chuyển sang <strong className="text-slate-900">Pi Ngoại tuyến</strong>.
+              <br />
+              • <strong className="text-slate-900">Độ tươi dữ liệu ({DEFAULT_TELEMETRY_FRESHNESS_SEC}s):</strong> nếu không có gói telemetry mới quá {local.telemetryFreshnessSec ?? DEFAULT_TELEMETRY_FRESHNESS_SEC}s (do Pi tắt/ngừng Python/mất mạng), bộ đếm thời gian Web tạm dừng ngay lập tức thay vì chờ hết {local.piOfflineTimeoutSec ?? DEFAULT_PI_OFFLINE_TIMEOUT_SEC}s.
             </p>
           </div>
 

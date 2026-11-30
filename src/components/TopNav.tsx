@@ -23,6 +23,9 @@ interface TopNavProps {
   onOpenMobileMenu: () => void;
   currentUser: AuthUser;
   isConnected: boolean;
+  isPiOnline?: boolean;
+  isTelemetryFresh?: boolean;
+  isFaceSessionVerified?: boolean;
   isSimulating: boolean;
   toggleSimulation: () => void;
   soundEnabled: boolean;
@@ -44,6 +47,9 @@ export const TopNav: React.FC<TopNavProps> = ({
   onOpenMobileMenu,
   currentUser,
   isConnected,
+  isPiOnline,
+  isTelemetryFresh = true,
+  isFaceSessionVerified,
   isSimulating,
   toggleSimulation,
   soundEnabled,
@@ -125,24 +131,57 @@ export const TopNav: React.FC<TopNavProps> = ({
 
         {/* Right: Quick Telemetry Status + Tools & User */}
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-          {/* Real-time Status Badge */}
+          {/* Real-time Status Badge (separates Firebase Cloud vs Raspberry Pi 4) */}
           <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl glass-subcard text-xs text-slate-700 font-bold">
-            {isConnected ? (
-              <span className="flex items-center gap-1.5 text-[#16B364] font-extrabold">
+            {isSimulating ? (
+              <span className="flex items-center gap-1.5 text-amber-800 font-extrabold whitespace-nowrap">
+                <span className="relative flex h-2 w-2">
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                </span>
+                <span>Giả lập cục bộ</span>
+              </span>
+            ) : !isConnected ? (
+              <span className="flex items-center gap-1.5 text-rose-700 font-semibold whitespace-nowrap">
+                <WifiOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                <span>Mất kết nối Cloud</span>
+              </span>
+            ) : isPiOnline === false ? (
+              <span
+                className="flex items-center gap-1.5 text-amber-800 font-bold whitespace-nowrap"
+                title="Firebase đã kết nối, nhưng chưa nhận heartbeat mới từ Raspberry Pi 4"
+              >
+                <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>Pi 4 Ngoại tuyến</span>
+              </span>
+            ) : isPiOnline === true && isFaceSessionVerified === false ? (
+              <span className="flex items-center gap-1.5 text-sky-700 font-extrabold whitespace-nowrap">
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-500 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-600"></span>
+                </span>
+                <span>Pi 4 Trực tuyến • Chờ khuôn mặt</span>
+              </span>
+            ) : isPiOnline === true && isTelemetryFresh === false ? (
+              <span
+                className="flex items-center gap-1.5 text-amber-800 font-bold whitespace-nowrap"
+                title="Raspberry Pi 4 chưa hết ngưỡng offline nhưng dữ liệu telemetry đã quá ngưỡng tươi — bộ đếm tạm dừng"
+              >
+                <span className="relative flex h-2 w-2">
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                </span>
+                <span>Pi 4 • Dữ liệu gián đoạn</span>
+              </span>
+            ) : (
+              <span className="flex items-center gap-1.5 text-[#16B364] font-extrabold whitespace-nowrap">
                 <span className="relative flex h-2 w-2">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#16B364] opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-[#16B364]"></span>
                 </span>
-                <span>Trực tuyến</span>
-              </span>
-            ) : (
-              <span className="flex items-center gap-1.5 text-slate-600 font-semibold">
-                <WifiOff className="w-3.5 h-3.5 text-slate-500" />
-                <span>Chờ kết nối</span>
+                <span>{isPiOnline ? 'Pi 4 Trực tuyến' : 'Trực tuyến'}</span>
               </span>
             )}
             {lastUpdate && (
-              <span className="text-[11px] text-slate-500 font-mono hidden xl:inline">
+              <span className="text-[11px] text-slate-500 font-mono hidden xl:inline whitespace-nowrap">
                 • {lastUpdate}
               </span>
             )}
