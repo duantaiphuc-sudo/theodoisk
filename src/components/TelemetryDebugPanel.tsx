@@ -1,16 +1,19 @@
 import React from 'react';
 import { Bug, ChevronDown, ChevronUp } from 'lucide-react';
-import type { CounterSource } from '../types';
+import type { CounterSource, DeviceConnectionStatus, SystemUiStatus } from '../types';
 
 export interface TelemetryDebugData {
   uid: string | null;
   assignedDevice: string | null;
   isFirebaseConnected: boolean;
+  deviceConnectionStatus?: DeviceConnectionStatus;
+  systemUiStatus?: SystemUiStatus;
   isSimulating: boolean;
   isPiOnline: boolean;
   isTelemetryFresh: boolean;
   isFaceVerified: boolean;
   faceSessionStatus: string | null;
+  piSessionId?: string | null;
   isPiCounterFresh: boolean;
   counterSource: CounterSource;
   piOfflineTimeoutSec: number;
@@ -28,6 +31,17 @@ export interface TelemetryDebugData {
   currentVietnamDateKey: string;
   lastTimerTickMs: number | null;
   pauseReason: string | null;
+  listenerInitTimeMs?: number | null;
+  listenerInitCount?: number;
+  listenerTeardownCount?: number;
+  heartbeatResetCount?: number;
+  lastHeartbeatResetReason?: string | null;
+  snapshotsReceived?: number;
+  snapshotsAccepted?: number;
+  snapshotsRejected?: number;
+  lastRejectionReason?: string | null;
+  lastAudioEvent?: string | null;
+  lastAudioReason?: string | null;
 }
 
 interface TelemetryDebugPanelProps {
@@ -199,6 +213,69 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
               <span className="text-slate-600 font-medium">counterSource</span>
               <span className="font-mono font-extrabold text-slate-900">{data.counterSource}</span>
             </div>
+
+            {data.deviceConnectionStatus && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">deviceConnection / uiStatus</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {data.deviceConnectionStatus} / {data.systemUiStatus || 'AUTO'}
+                </span>
+              </div>
+            )}
+
+            {data.piSessionId !== undefined && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">piSessionId</span>
+                <span className="font-mono font-bold text-slate-900 truncate max-w-[160px]" title={data.piSessionId || ''}>
+                  {data.piSessionId || 'null'}
+                </span>
+              </div>
+            )}
+
+            {(data.listenerInitCount !== undefined || data.listenerTeardownCount !== undefined) && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">Listener init / teardown</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {data.listenerInitCount ?? 0} / {data.listenerTeardownCount ?? 0}
+                </span>
+              </div>
+            )}
+
+            {data.heartbeatResetCount !== undefined && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">heartbeatResetCount</span>
+                <span className="font-mono font-bold text-slate-900 truncate max-w-[160px]" title={data.lastHeartbeatResetReason || ''}>
+                  {data.heartbeatResetCount} ({data.lastHeartbeatResetReason || 'none'})
+                </span>
+              </div>
+            )}
+
+            {data.snapshotsReceived !== undefined && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">Snapshots (rx / ok / rej)</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {data.snapshotsReceived} / {data.snapshotsAccepted ?? 0} / {data.snapshotsRejected ?? 0}
+                </span>
+              </div>
+            )}
+
+            {data.lastRejectionReason && (
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2">
+                <span className="text-amber-800 font-medium">lastRejectionReason</span>
+                <span className="font-mono font-bold text-amber-900 truncate max-w-[160px]" title={data.lastRejectionReason}>
+                  {data.lastRejectionReason}
+                </span>
+              </div>
+            )}
+
+            {data.lastAudioEvent && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">lastAudioGate</span>
+                <span className="font-mono font-bold text-slate-900 truncate max-w-[180px]" title={`${data.lastAudioEvent}: ${data.lastAudioReason || ''}`}>
+                  {data.lastAudioEvent} ({data.lastAudioReason || 'n/a'})
+                </span>
+              </div>
+            )}
           </div>
         </div>
       )}

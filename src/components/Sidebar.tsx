@@ -25,7 +25,8 @@ import {
   Bot,
   BrainCircuit
 } from 'lucide-react';
-import { AuthUser, MainNavTab } from '../types';
+import { AuthUser, DeviceConnectionStatus, MainNavTab } from '../types';
+import { deriveSystemUiStatus } from '../domain/piLiveness';
 
 interface SidebarProps {
   activeTab: MainNavTab;
@@ -38,6 +39,8 @@ interface SidebarProps {
   isPiOnline?: boolean;
   isTelemetryFresh?: boolean;
   isFaceSessionVerified?: boolean;
+  deviceConnectionStatus?: DeviceConnectionStatus;
+  isStopped?: boolean;
   isSimulating: boolean;
   toggleSimulation: () => void;
   soundEnabled: boolean;
@@ -68,6 +71,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isPiOnline,
   isTelemetryFresh = true,
   isFaceSessionVerified,
+  deviceConnectionStatus,
+  isStopped = false,
   isSimulating,
   toggleSimulation,
   soundEnabled,
@@ -90,6 +95,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const collapsed = !!isCollapsed;
   // On mobile drawer, always expanded. On desktop, expanded if not collapsed OR if hovered
   const isExpanded = mobileOpen || !collapsed || isHovered;
+  const systemStatus = deriveSystemUiStatus({
+    isSimulating,
+    connectionStatus: deviceConnectionStatus,
+    isFirebaseConnected: isConnected,
+    isPiOnline,
+    isTelemetryFresh,
+    isFaceSessionVerified,
+    isStopped,
+  });
 
   const handleLogoClick = () => {
     setActiveTab('overview');
@@ -579,37 +593,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between px-3 py-1.5 rounded-xl glass-subcard border text-xs shadow-2xs transition-all">
                 <div className="flex items-center gap-2 min-w-0">
-                  {isSimulating ? (
+                  {systemStatus.uiStatus === 'SIMULATION' ? (
                     <>
                       <span className="relative flex h-2 w-2 shrink-0">
                         <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
                       </span>
-                      <span className="font-semibold text-amber-900 text-[11px] truncate">Giả lập Web</span>
+                      <span className="font-semibold text-amber-900 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
                     </>
-                  ) : !isConnected ? (
-                    <>
-                      <WifiOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                      <span className="font-semibold text-rose-700 text-[11px] truncate">Cloud Offline</span>
-                    </>
-                  ) : isPiOnline === false ? (
-                    <>
-                      <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      <span className="font-semibold text-amber-800 text-[11px] truncate">Pi 4 Ngoại tuyến</span>
-                    </>
-                  ) : isPiOnline === true && isFaceSessionVerified === false ? (
+                  ) : systemStatus.uiStatus === 'CHECKING' ? (
                     <>
                       <span className="relative flex h-2 w-2 shrink-0">
                         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
                         <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
                       </span>
-                      <span className="font-semibold text-sky-800 text-[11px] truncate">Pi 4 • Chờ khuôn mặt</span>
+                      <span className="font-semibold text-sky-800 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
                     </>
-                  ) : isPiOnline === true && isTelemetryFresh === false ? (
+                  ) : systemStatus.uiStatus === 'UNREACHABLE' ? (
+                    <>
+                      <WifiOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                      <span className="font-semibold text-rose-700 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
+                    </>
+                  ) : systemStatus.uiStatus === 'OFFLINE' ? (
+                    <>
+                      <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span className="font-semibold text-amber-800 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
+                    </>
+                  ) : systemStatus.uiStatus === 'ONLINE_WAIT_FACE' ? (
+                    <>
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
+                      </span>
+                      <span className="font-semibold text-sky-800 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
+                    </>
+                  ) : systemStatus.uiStatus === 'ONLINE_STALE_TELEMETRY' ? (
                     <>
                       <span className="relative flex h-2 w-2 shrink-0">
                         <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
                       </span>
-                      <span className="font-semibold text-amber-800 text-[11px] truncate">Pi 4 • Gián đoạn</span>
+                      <span className="font-semibold text-amber-800 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
                     </>
                   ) : (
                     <>
@@ -618,37 +640,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
                       </span>
                       <span className="font-semibold text-slate-800 text-[11px] truncate">
-                        {isPiOnline ? 'Pi 4 Trực tuyến' : 'Firebase IoT'}
+                        {systemStatus.sidebarLabel}
                       </span>
                     </>
                   )}
                 </div>
                 <span
                   className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold whitespace-nowrap ${
-                    isSimulating
+                    systemStatus.uiStatus === 'SIMULATION'
                       ? 'bg-amber-50 text-amber-800'
-                      : !isConnected
-                      ? 'bg-rose-50 text-rose-700'
-                      : isPiOnline === false
-                      ? 'bg-amber-50 text-amber-800'
-                      : isPiOnline === true && isFaceSessionVerified === false
+                      : systemStatus.uiStatus === 'CHECKING'
                       ? 'bg-sky-50 text-sky-700'
-                      : isPiOnline === true && isTelemetryFresh === false
+                      : systemStatus.uiStatus === 'UNREACHABLE'
+                      ? 'bg-rose-50 text-rose-700'
+                      : systemStatus.uiStatus === 'OFFLINE'
+                      ? 'bg-amber-50 text-amber-800'
+                      : systemStatus.uiStatus === 'ONLINE_WAIT_FACE'
+                      ? 'bg-sky-50 text-sky-700'
+                      : systemStatus.uiStatus === 'ONLINE_STALE_TELEMETRY'
                       ? 'bg-amber-50 text-amber-800'
                       : 'bg-emerald-50 text-emerald-700'
                   }`}
                 >
-                  {isSimulating
-                    ? 'SIM'
-                    : !isConnected
-                    ? 'OFFLINE'
-                    : isPiOnline === false
-                    ? 'PI OFF'
-                    : isPiOnline === true && isFaceSessionVerified === false
-                    ? 'WAIT'
-                    : isPiOnline === true && isTelemetryFresh === false
-                    ? 'STALE'
-                    : 'LIVE'}
+                  {systemStatus.shortBadge}
                 </span>
               </div>
               {!isSimulating && (
@@ -663,34 +677,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
           ) : (
             <div
               title={
-                isSimulating
+                systemStatus.uiStatus === 'SIMULATION'
                   ? 'Chế độ giả lập Web (SIM)'
-                  : !isConnected
+                  : systemStatus.uiStatus === 'CHECKING'
+                  ? 'Đang kiểm tra kết nối Raspberry Pi 4 (CHECKING)'
+                  : systemStatus.uiStatus === 'UNREACHABLE'
                   ? 'Firebase Cloud: Chưa kết nối (OFFLINE)'
-                  : isPiOnline === false
+                  : systemStatus.uiStatus === 'OFFLINE'
                   ? 'Cloud OK • Raspberry Pi 4: Ngoại tuyến (PI OFF)'
-                  : isPiOnline === true && isFaceSessionVerified === false
+                  : systemStatus.uiStatus === 'ONLINE_WAIT_FACE'
                   ? 'Raspberry Pi 4: Trực tuyến • Chờ xác thực khuôn mặt'
-                  : isPiOnline === true && isTelemetryFresh === false
+                  : systemStatus.uiStatus === 'ONLINE_STALE_TELEMETRY'
                   ? 'Raspberry Pi 4: Dữ liệu gián đoạn — Chờ dữ liệu mới (STALE)'
                   : 'Raspberry Pi 4: Trực tuyến (LIVE)'
               }
               className="w-10 h-7 rounded-lg glass-subcard border flex items-center justify-center cursor-help"
             >
-              {isSimulating ? (
+              {systemStatus.uiStatus === 'SIMULATION' ? (
                 <span className="relative flex h-2.5 w-2.5">
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500"></span>
                 </span>
-              ) : !isConnected ? (
-                <WifiOff className="w-3.5 h-3.5 text-rose-500" />
-              ) : isPiOnline === false ? (
-                <WifiOff className="w-3.5 h-3.5 text-amber-600" />
-              ) : isPiOnline === true && isFaceSessionVerified === false ? (
+              ) : systemStatus.uiStatus === 'CHECKING' ? (
                 <span className="relative flex h-2.5 w-2.5">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-sky-500"></span>
                 </span>
-              ) : isPiOnline === true && isTelemetryFresh === false ? (
+              ) : systemStatus.uiStatus === 'UNREACHABLE' ? (
+                <WifiOff className="w-3.5 h-3.5 text-rose-500" />
+              ) : systemStatus.uiStatus === 'OFFLINE' ? (
+                <WifiOff className="w-3.5 h-3.5 text-amber-600" />
+              ) : systemStatus.uiStatus === 'ONLINE_WAIT_FACE' ? (
+                <span className="relative flex h-2.5 w-2.5">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-sky-500"></span>
+                </span>
+              ) : systemStatus.uiStatus === 'ONLINE_STALE_TELEMETRY' ? (
                 <span className="relative flex h-2.5 w-2.5">
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500"></span>
                 </span>

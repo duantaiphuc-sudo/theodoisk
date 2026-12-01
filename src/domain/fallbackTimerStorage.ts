@@ -277,6 +277,7 @@ export function restoreCombinedFallbackTimeStats(params: {
     continuousSittingSeconds: cycle?.continuousSittingSeconds ?? 0,
     continuousStandingSeconds: cycle?.continuousStandingSeconds ?? 0,
     badPostureSeconds: cycle?.badPostureSeconds ?? 0,
+    continuousBadPostureSeconds: cycle?.badPostureSeconds ?? 0,
   };
 
   const candidates = [daily?.updatedAtMs ?? 0, cycle?.updatedAtMs ?? 0].filter(v => v > 0);

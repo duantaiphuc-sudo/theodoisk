@@ -776,7 +776,7 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
                   placeholder={String(DEFAULT_PI_OFFLINE_TIMEOUT_SEC)}
                 />
                 <span className="text-[10px] text-sky-900 font-bold mt-1.5 block whitespace-nowrap">
-                  Mặc định {DEFAULT_PI_OFFLINE_TIMEOUT_SEC}s ({formatDurationHint(local.piOfflineTimeoutSec ?? DEFAULT_PI_OFFLINE_TIMEOUT_SEC)})
+                  Pi Offline Timeout (giây) • Mặc định {DEFAULT_PI_OFFLINE_TIMEOUT_SEC}s ({formatDurationHint(local.piOfflineTimeoutSec ?? DEFAULT_PI_OFFLINE_TIMEOUT_SEC)})
                 </span>
               </div>
 
@@ -800,10 +800,20 @@ export const AlertSettingsModal: React.FC<AlertSettingsModalProps> = ({
                   placeholder={String(DEFAULT_TELEMETRY_FRESHNESS_SEC)}
                 />
                 <span className="text-[10px] text-emerald-900 font-bold mt-1.5 block whitespace-nowrap">
-                  Mặc định {DEFAULT_TELEMETRY_FRESHNESS_SEC}s (dừng bộ đếm nếu gói cũ)
+                  Độ tươi Telemetry (giây) • Mặc định {DEFAULT_TELEMETRY_FRESHNESS_SEC}s
                 </span>
               </div>
             </div>
+
+            {Number(local.telemetryFreshnessSec ?? DEFAULT_TELEMETRY_FRESHNESS_SEC) >
+              Number(local.piOfflineTimeoutSec ?? DEFAULT_PI_OFFLINE_TIMEOUT_SEC) && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-950 text-[11px] font-bold"
+              >
+                ⚠️ Độ tươi Telemetry đang lớn hơn Pi Offline Timeout — khi lưu hệ thống sẽ tự giới hạn độ tươi ≤ ngưỡng mất kết nối Pi.
+              </div>
+            )}
 
             <p className="text-[11px] text-slate-700 leading-relaxed">
               • <strong className="text-slate-900">Ngưỡng mất kết nối Pi ({DEFAULT_PI_OFFLINE_TIMEOUT_SEC}s):</strong> dùng cho chu kỳ heartbeat ~60s từ Pi 4; quá ngưỡng này hệ thống chuyển sang <strong className="text-slate-900">Pi Ngoại tuyến</strong>.

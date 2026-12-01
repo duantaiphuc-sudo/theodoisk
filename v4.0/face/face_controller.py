@@ -11,6 +11,7 @@ This code intentionally contains no service-account private key.
 import queue
 import threading
 import time
+import uuid
 from firebase_admin import firestore
 
 from .face_engine import FaceEngine, FaceEngineError, MODEL_NAME
@@ -32,8 +33,10 @@ class FaceController:
         self.stop_event = threading.Event()
         self.guard = threading.RLock()
         self._state = {'status': 'WAIT_LOGIN', 'uid': None, 'progress': '',
-                       'reason': 'STARTUP', 'epoch': 0}
+                       'reason': 'STARTUP', 'epoch': 0, 'session_id': None}
         self._dirty = True
+        self._last_heartbeat_at = 0.0
+        self.heartbeat_interval_seconds = 45.0
         self._assignment = (None, None)  # UID, assignment_id (authoritative)
         self._assignment_generation = 0
         self._assignment_checked_at = 0.0
@@ -65,8 +68,13 @@ class FaceController:
         with self.guard:
             old = self._state
             epoch = old['epoch'] + int((old['status'], old['uid']) != (status, uid))
+            if status == 'VERIFIED' and uid:
+                session_id = old.get('session_id') if (old.get('status') == 'VERIFIED' and old.get('uid') == uid and old.get('session_id')) else str(uuid.uuid4())
+            else:
+                session_id = None
             self._state = {'status': status, 'uid': uid,
-                           'progress': progress, 'reason': reason, 'epoch': epoch}
+                           'progress': progress, 'reason': reason, 'epoch': epoch,
+                           'session_id': session_id}
             self._dirty = True
 
     def lock(self, reason='AWAY_OVER_30S'):
@@ -344,17 +352,23 @@ class FaceController:
                 self._next_auto_probe = time.monotonic() + 8.0
 
     def _publish_state(self):
+        now = time.monotonic()
         with self.guard:
-            if not self._dirty:
+            heartbeat_due = (now - self._last_heartbeat_at) >= self.heartbeat_interval_seconds
+            if not self._dirty and not heartbeat_due:
                 return
             snap = dict(self._state)
             assignment = self._assignment[1]
             generation = self._assignment_generation
+        is_stopped = snap.get('reason') == 'STOPPED'
         self.session.set({'uid':snap['uid'], 'status':snap['status'],
                           'progress':snap['progress'], 'reason':snap['reason'],
                           'assignment_id':assignment,
+                          'session_id':snap.get('session_id'),
+                          'heartbeat_at': None if is_stopped else firestore.SERVER_TIMESTAMP,
                           'updated_at':firestore.SERVER_TIMESTAMP},merge=True)
         with self.guard:
+            self._last_heartbeat_at = time.monotonic()
             if self._state == snap and self._assignment_generation == generation:
                 self._dirty = False
 

@@ -478,11 +478,12 @@ class FaceController:
             snap = dict(self._state)
             assignment = self._assignment[1]
             generation = self._assignment_generation
+        is_stopped = snap.get('reason') == 'STOPPED'
         self.session.set({'uid':snap['uid'], 'status':snap['status'],
                           'progress':snap['progress'], 'reason':snap['reason'],
                           'assignment_id':assignment,
                           'session_id':snap.get('session_id'),
-                          'heartbeat_at':firestore.SERVER_TIMESTAMP,
+                          'heartbeat_at': None if is_stopped else firestore.SERVER_TIMESTAMP,
                           'updated_at':firestore.SERVER_TIMESTAMP},merge=True)
         with self.guard:
             self._last_heartbeat_at = time.monotonic()

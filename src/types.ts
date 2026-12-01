@@ -30,9 +30,23 @@ export interface HealthTelemetry {
   piSessionStatus?: string | null;
   rawPostureStatus?: number;
   rawTrackingActive?: boolean;
+  isExplicitlyCleared?: boolean;
+  isStopped?: boolean;
+  clearedAtMs?: number | null;
 }
 
 export type CounterSource = 'PI' | 'WEB_FALLBACK' | 'SIMULATION' | 'PAUSED';
+
+export type DeviceConnectionStatus = 'CHECKING' | 'ONLINE' | 'OFFLINE' | 'UNREACHABLE';
+
+export type SystemUiStatus =
+  | 'SIMULATION'
+  | 'CHECKING'
+  | 'UNREACHABLE'
+  | 'OFFLINE'
+  | 'ONLINE_WAIT_FACE'
+  | 'ONLINE_STALE_TELEMETRY'
+  | 'ONLINE_MONITORING';
 
 export type UserRole = 'admin' | 'manager' | 'employee';
 
@@ -132,6 +146,7 @@ export interface TimeCalculations {
   continuousSittingSeconds: number; // Thời gian ngồi liên tục
   continuousStandingSeconds: number; // Thời gian đứng liên tục trong chu kỳ Sit-Stand
   continuousBadPostureSeconds?: number; // Thời gian sai tư thế liên tục hiện tại (reset khi ngồi đúng/đứng/rời ghế)
+  dailyBadPostureSeconds?: number; // Tương thích tổng thời gian sai tư thế trong ngày
   nextStandReminderAt?: string | number | null;
   nextStandReminderInSec?: number | null;
 }

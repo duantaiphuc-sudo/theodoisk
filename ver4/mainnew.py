@@ -434,6 +434,9 @@ class FirebasePublisher:
                             "spo2": 0.0,
                             "session_id": None,
                             "session_status": state.get("session_status") or "WAIT_LOGIN",
+                            "source": "Pi 4 - MainNew",
+                            "cleared_at": None,
+                            "heartbeat_at": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
                             "timestamp": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
                         }
                     else:
@@ -453,6 +456,9 @@ class FirebasePublisher:
                             "next_stand_reminder_at": time_snap.get("nextStandReminderAt"),
                             "session_id": state.get("session_id"),
                             "session_status": state.get("session_status") or "VERIFIED",
+                            "source": "Pi 4 - MainNew",
+                            "cleared_at": None,
+                            "heartbeat_at": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
                             "timestamp": __import__('firebase_admin').firestore.SERVER_TIMESTAMP,
                         }
                     self.manager.doc_ref.set(device_payload, merge=True)
@@ -1070,6 +1076,7 @@ def main():
                         "tracking_active": False, "bpm": 0.0,
                         "heart_rate": 0.0, "spo2": 0.0,
                         "session_id": None, "session_status": "STOPPED",
+                        "heartbeat_at": None,
                         "timestamp": _firestore.SERVER_TIMESTAMP,
                     }, merge=True)
                 except Exception as exc:

@@ -14,7 +14,9 @@ import { initializeFirebaseApp, markQuotaExceeded, checkIsQuotaExceeded, getAppF
 import {
   DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
   extractPiHeartbeatMs,
+  isPiStoppedSignal,
   normalizePiOfflineTimeoutSec,
+  parsePiTimestampMs,
 } from '../domain/piLiveness';
 
 export const TELEMETRY_STALE_THRESHOLD_SECONDS = DEFAULT_PI_OFFLINE_TIMEOUT_SEC;
@@ -24,16 +26,18 @@ export function normalizeTelemetry(
   sourceName: string,
   timeoutSec: number = TELEMETRY_STALE_THRESHOLD_SECONDS
 ): HealthTelemetry {
-  const bpm = Number(raw.bpm || raw.heart_rate || raw.hr || 0);
-  const spo2 = Number(raw.spo2 || raw.oxygen || raw.spO2 || 0);
+  const isStopped = isPiStoppedSignal(raw);
+  let bpm = isStopped ? 0 : Number(raw.bpm || raw.heart_rate || raw.hr || 0);
+  let spo2 = isStopped ? 0 : Number(raw.spo2 || raw.oxygen || raw.spO2 || 0);
 
   const rawLongSittingVal = raw.long_sitting_alert ?? raw.longSittingAlert;
   let longSittingAlert =
-    typeof rawLongSittingVal === 'boolean'
+    !isStopped &&
+    (typeof rawLongSittingVal === 'boolean'
       ? rawLongSittingVal
-      : rawLongSittingVal === 'true' || rawLongSittingVal === 1 || rawLongSittingVal === '1';
+      : rawLongSittingVal === 'true' || rawLongSittingVal === 1 || rawLongSittingVal === '1');
 
-  let postureStatus = 0;
+  let postureStatus = isStopped ? -1 : 0;
   const rawStatusVal =
     raw.posture_status ??
     raw.postureStatus ??
@@ -53,7 +57,7 @@ export function normalizeTelemetry(
     typeof rawStatusVal !== 'boolean';
   const explicitNumericStatus = hasExplicitNumericStatus ? Number(rawStatusVal) : null;
 
-  if (rawStatusVal === -1 || rawStatusVal === '-1') {
+  if (isStopped || rawStatusVal === -1 || rawStatusVal === '-1') {
     postureStatus = -1;
   } else if (rawStatusVal !== undefined && rawStatusVal !== null) {
     if (typeof rawStatusVal === 'string') {
@@ -82,42 +86,42 @@ export function normalizeTelemetry(
     }
   }
 
-  if (postureStatus === 4) {
+  if (postureStatus === 4 && !isStopped) {
     longSittingAlert = true;
   }
 
   const rawLabelStr = String(raw.posture_label || raw.postureLabel || raw.label || '').toLowerCase();
-  const rawStatusName = String(raw.status || raw.Status || '').toUpperCase();
+  const rawStatusName = String(raw.session_status || raw.sessionStatus || raw.status || raw.Status || '').toUpperCase();
 
   const isFaceAuthWaiting =
-    rawStatusName === 'WAIT_LOGIN' ||
-    rawLabelStr.includes('xác thực') ||
-    rawLabelStr.includes('xac thuc') ||
-    rawLabelStr.includes('chưa verified') ||
-    rawLabelStr.includes('chua verified') ||
-    rawLabelStr.includes('đang xác nhận') ||
-    rawLabelStr.includes('dang xac nhan') ||
-    rawLabelStr.includes('verifying') ||
-    rawLabelStr.includes('chờ') ||
-    rawLabelStr.includes('wait_login');
+    !isStopped &&
+    (rawStatusName === 'WAIT_LOGIN' ||
+      rawLabelStr.includes('xác thực') ||
+      rawLabelStr.includes('xac thuc') ||
+      rawLabelStr.includes('chưa verified') ||
+      rawLabelStr.includes('chua verified') ||
+      rawLabelStr.includes('khuôn mặt') ||
+      rawLabelStr.includes('wait_login'));
 
   const isExplicitCameraErrorText =
-    rawStatusName === 'ERROR' ||
-    rawLabelStr.includes('lỗi') ||
-    rawLabelStr.includes('loi ') ||
-    rawLabelStr.includes('error') ||
-    rawLabelStr.includes('mất camera') ||
-    rawLabelStr.includes('ngắt kết nối');
+    !isStopped &&
+    (rawStatusName === 'ERROR' ||
+      rawLabelStr.includes('lỗi') ||
+      rawLabelStr.includes('loi ') ||
+      rawLabelStr.includes('error') ||
+      rawLabelStr.includes('mất camera') ||
+      rawLabelStr.includes('ngắt kết nối'));
 
   const isCameraError =
     isExplicitCameraErrorText ||
-    (rawStatusVal === -1 &&
+    (!isStopped &&
+      rawStatusVal === -1 &&
       raw.tracking_active === false &&
       !isFaceAuthWaiting &&
       rawLabelStr !== '' &&
       rawLabelStr !== 'chưa có dữ liệu');
 
-  if (rawStatusVal === -1 || rawStatusVal === '-1' || isFaceAuthWaiting || isCameraError) {
+  if (isStopped || rawStatusVal === -1 || rawStatusVal === '-1' || isFaceAuthWaiting || isCameraError) {
     postureStatus = -1;
   } else if (rawStatusName === 'STAND' || rawLabelStr.includes('đứng') || rawLabelStr.includes('dung /') || rawLabelStr.includes('stand')) {
     postureStatus = 5;
@@ -147,8 +151,19 @@ export function normalizeTelemetry(
     postureStatus = explicitNumericStatus;
   }
 
+  if (isStopped || isFaceAuthWaiting) {
+    bpm = 0;
+    spo2 = 0;
+  }
+
   const postureLabels: Record<number, string> = {
-    [-1]: isCameraError ? 'Lỗi kết nối Camera' : isFaceAuthWaiting ? 'Chờ xác thực khuôn mặt' : 'Đang xác nhận tư thế',
+    [-1]: isStopped
+      ? 'Đã kết thúc phiên'
+      : isCameraError
+      ? 'Lỗi kết nối Camera'
+      : isFaceAuthWaiting
+      ? 'Chờ xác thực khuôn mặt'
+      : 'Đang xác nhận tư thế',
     0: 'Tư thế ĐÚNG',
     1: 'Tư thế SAI (Cúi gù)',
     2: 'NGOÀI VÙNG CAMERA',
@@ -157,36 +172,42 @@ export function normalizeTelemetry(
     5: 'Tư thế ĐỨNG (Làm việc)',
   };
 
-  const inZone = Boolean(
-    raw.is_in_zone !== undefined
-      ? raw.is_in_zone
-      : raw.in_zone !== undefined
-      ? raw.in_zone
-      : raw.inZone !== undefined
-      ? raw.inZone
-      : postureStatus !== 2 && postureStatus !== -1
-  );
+  const inZone = isStopped || isFaceAuthWaiting
+    ? false
+    : Boolean(
+        raw.is_in_zone !== undefined
+          ? raw.is_in_zone
+          : raw.in_zone !== undefined
+          ? raw.in_zone
+          : raw.inZone !== undefined
+          ? raw.inZone
+          : postureStatus !== 2 && postureStatus !== -1
+      );
 
   const rawTracking =
     raw.tracking_active !== undefined
       ? raw.tracking_active
       : raw.trackingActive;
 
-  const trackingActive = Boolean(
-    rawTracking !== undefined
-      ? rawTracking
-      : (postureStatus === 0 || postureStatus === 1 || postureStatus === 3 || postureStatus === 4 || postureStatus === 5 || (inZone && postureStatus !== -1))
-  );
+  const trackingActive = isStopped || isFaceAuthWaiting
+    ? false
+    : Boolean(
+        rawTracking !== undefined
+          ? rawTracking
+          : (postureStatus === 0 || postureStatus === 1 || postureStatus === 3 || postureStatus === 4 || postureStatus === 5 || (inZone && postureStatus !== -1))
+      );
 
   const rawPiMs = extractPiHeartbeatMs(raw);
+  const clearedAtMs = parsePiTimestampMs(raw.cleared_at ?? raw.clearedAt);
+  const rawSourceStr = String(raw.source || '');
   const effectiveTimeoutSec = normalizePiOfflineTimeoutSec(timeoutSec);
   const timestampStr = rawPiMs !== null ? new Date(rawPiMs).toISOString() : '';
   const packetAgeSeconds = rawPiMs !== null ? Math.max(0, Math.floor((Date.now() - rawPiMs) / 1000)) : undefined;
-  const isStale = rawPiMs === null || (packetAgeSeconds !== undefined && packetAgeSeconds > effectiveTimeoutSec);
+  const isStale = isStopped || rawPiMs === null || (packetAgeSeconds !== undefined && packetAgeSeconds > effectiveTimeoutSec);
 
   let image: string | undefined = undefined;
   const rawImage = raw.image || raw.image_base64 || raw.camera_frame || raw.frame || raw.image_url || raw.snapshot;
-  if (typeof rawImage === 'string' && rawImage.trim().length > 0) {
+  if (!isStopped && typeof rawImage === 'string' && rawImage.trim().length > 0) {
     const trimmed = rawImage.trim();
     if (trimmed.startsWith('data:image') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       image = trimmed;
@@ -195,8 +216,22 @@ export function normalizeTelemetry(
     }
   }
 
+  const isExplicitlyCleared =
+    !isStopped &&
+    !isCameraError &&
+    ((clearedAtMs !== null && rawPiMs === null) ||
+      (rawSourceStr.includes('Đã xóa') && rawPiMs === null) ||
+      (postureStatus === -1 &&
+        String(raw.posture_label || raw.postureLabel || '') === 'Chưa có dữ liệu' &&
+        bpm === 0 &&
+        spo2 === 0 &&
+        !trackingActive &&
+        !image));
+
   let resolvedLabel =
-    postureStatus === 4
+    isStopped
+      ? 'Đã kết thúc phiên'
+      : postureStatus === 4
       ? 'Không xác định (dữ liệu cũ)'
       : raw.posture_label ||
         raw.postureLabel ||
@@ -244,17 +279,19 @@ export function normalizeTelemetry(
     confidence: raw.confidence ? Number(raw.confidence) : 95,
     angleNeck: raw.angle_neck !== undefined ? Number(raw.angle_neck) : undefined,
     postureWarning: raw.posture_warning || raw.postureWarning || (postureStatus === 1 ? 'Cột sống đang bị gù hoặc cúi cổ' : undefined),
-    hasAlert: Boolean(
-      raw.hasAlert ||
-        raw.has_alert ||
-        raw.hr_alert ||
-        raw.spo2_alert ||
-        raw.bad_posture_alert ||
-        longSittingAlert ||
-        postureStatus === 1 ||
-        postureStatus === 3 ||
-        postureStatus === 4
-    ),
+    hasAlert:
+      !isStopped &&
+      Boolean(
+        raw.hasAlert ||
+          raw.has_alert ||
+          raw.hr_alert ||
+          raw.spo2_alert ||
+          raw.bad_posture_alert ||
+          longSittingAlert ||
+          postureStatus === 1 ||
+          postureStatus === 3 ||
+          postureStatus === 4
+      ),
     longSittingAlert,
     continuousSittingSeconds,
     nextStandReminderAt,
@@ -264,13 +301,20 @@ export function normalizeTelemetry(
     packetAgeSeconds,
     image,
     userId: (raw.userId || raw.user_id || raw.uid) ? String(raw.userId || raw.user_id || raw.uid) : undefined,
-    faceVerified: Boolean(raw.face_verified || raw.faceVerified || raw.session_status === 'VERIFIED'),
+    faceVerified: !isStopped && !isFaceAuthWaiting && Boolean(raw.face_verified || raw.faceVerified || raw.session_status === 'VERIFIED'),
     piHeartbeatAt: timestampStr || null,
-    piTimestampValid: rawPiMs !== null,
+    piTimestampValid: !isStopped && rawPiMs !== null,
     piSessionId: (raw.sessionId || raw.session_id) ? String(raw.sessionId || raw.session_id) : null,
-    piSessionStatus: (raw.session_status || raw.sessionStatus || raw.status) ? String(raw.session_status || raw.sessionStatus || raw.status) : null,
+    piSessionStatus: isStopped
+      ? 'STOPPED'
+      : (raw.session_status || raw.sessionStatus || raw.status)
+      ? String(raw.session_status || raw.sessionStatus || raw.status)
+      : null,
     rawPostureStatus: explicitNumericStatus !== null ? explicitNumericStatus : postureStatus,
     rawTrackingActive: rawTracking !== undefined ? Boolean(rawTracking) : trackingActive,
+    isStopped,
+    isExplicitlyCleared,
+    clearedAtMs,
   };
 }
 
@@ -282,6 +326,7 @@ export interface PiHeartbeatEvent {
   sessionStatus?: string;
   sessionId?: string | null;
   source?: string;
+  isStopped?: boolean;
 }
 
 export function subscribeToFirebaseTelemetry(
@@ -342,15 +387,24 @@ export function subscribeToFirebaseTelemetry(
       let sessionUid: string | null = null;
       let sessionHeartbeatMs: number | null = null;
       let sessionId: string | null = null;
+      let isSessionStopped = false;
+      let sessionStoppedAtMs: number | null = null;
       let lastRawDoc: Record<string, any> | null = null;
 
-      const buildLockedTelemetry = (label: string, rawDoc: Record<string, any> | null): HealthTelemetry => {
-        const rawPiMs = extractPiHeartbeatMs(rawDoc);
-        const candidates = [rawPiMs, sessionHeartbeatMs].filter((v): v is number => v !== null && v > 0);
-        const bestPiMs = candidates.length > 0 ? Math.max(...candidates) : null;
-        const piTimestampIso = bestPiMs !== null ? new Date(bestPiMs).toISOString() : '';
+      const buildLockedTelemetry = (
+        label: string,
+        rawDoc: Record<string, any> | null,
+        stoppedOverride = false
+      ): HealthTelemetry => {
+        const docStopped = stoppedOverride || isPiStoppedSignal(rawDoc);
+        const docTsMs = docStopped ? null : extractPiHeartbeatMs(rawDoc);
+        const effectiveSessionHb = isSessionStopped ? null : sessionHeartbeatMs;
+        const candidates = [docTsMs, effectiveSessionHb].filter((v): v is number => v !== null && v > 0);
+        const bestPiMs = docStopped ? null : (candidates.length > 0 ? Math.max(...candidates) : null);
+        const docTimestampIso = docTsMs !== null ? new Date(docTsMs).toISOString() : '';
+        const piHeartbeatIso = bestPiMs !== null ? new Date(bestPiMs).toISOString() : null;
         const ageSec = bestPiMs !== null ? Math.max(0, Math.floor((Date.now() - bestPiMs) / 1000)) : undefined;
-        const isStale = bestPiMs === null || (ageSec !== undefined && ageSec > effectiveTimeout);
+        const isStale = docStopped || bestPiMs === null || (ageSec !== undefined && ageSec > effectiveTimeout);
 
         return {
           bpm: 0,
@@ -362,12 +416,13 @@ export function subscribeToFirebaseTelemetry(
           hasAlert: false,
           longSittingAlert: false,
           faceVerified: false,
-          timestamp: piTimestampIso,
-          piHeartbeatAt: piTimestampIso || null,
-          piTimestampValid: bestPiMs !== null,
-          piSessionId: sessionId,
-          piSessionStatus: sessionStatus,
+          timestamp: docTimestampIso,
+          piHeartbeatAt: piHeartbeatIso,
+          piTimestampValid: !docStopped && bestPiMs !== null,
+          piSessionId: docStopped ? null : sessionId,
+          piSessionStatus: docStopped ? 'STOPPED' : sessionStatus,
           isStale,
+          isStopped: docStopped,
           packetAgeSeconds: ageSec,
           source: `Pi 4 - ${effectiveDoc}`,
           confidence: 0,
@@ -376,8 +431,33 @@ export function subscribeToFirebaseTelemetry(
 
       const emitEvaluatedDoc = (raw: Record<string, any>) => {
         const currentAuthUid = auth.currentUser?.uid;
+        const docStopped = isPiStoppedSignal(raw);
         const rawPiMs = extractPiHeartbeatMs(raw);
-        const candidates = [rawPiMs, sessionHeartbeatMs].filter((v): v is number => v !== null && v > 0);
+
+        if (!docStopped && rawPiMs !== null && isSessionStopped && sessionStoppedAtMs !== null && rawPiMs > sessionStoppedAtMs + 2000) {
+          isSessionStopped = false;
+          sessionStoppedAtMs = null;
+        }
+
+        const effectiveStopped =
+          docStopped ||
+          (isSessionStopped && (rawPiMs === null || sessionStoppedAtMs === null || rawPiMs <= sessionStoppedAtMs + 2000));
+
+        if (effectiveStopped) {
+          onPiHeartbeat?.({
+            heartbeatAtMs: null,
+            telemetryTimestampMs: null,
+            sessionStatus: 'STOPPED',
+            sessionId: null,
+            source: `Pi 4 - ${effectiveDoc}`,
+            isStopped: true,
+          });
+          onData(buildLockedTelemetry('Đã kết thúc phiên trên Raspberry Pi 4', raw, true));
+          return;
+        }
+
+        const effectiveSessionHb = isSessionStopped ? null : sessionHeartbeatMs;
+        const candidates = [rawPiMs, effectiveSessionHb].filter((v): v is number => v !== null && v > 0);
         const bestPiMs = candidates.length > 0 ? Math.max(...candidates) : null;
         const rawSessionId = (raw.sessionId || raw.session_id || sessionId || null) as string | null;
 
@@ -388,6 +468,7 @@ export function subscribeToFirebaseTelemetry(
           sessionStatus,
           sessionId: rawSessionId,
           source: `Pi 4 - ${effectiveDoc}`,
+          isStopped: false,
         });
 
         // A. Nếu trạm đã phân công cho UID khác -> tước quyền hiển thị sinh hiệu
@@ -418,13 +499,12 @@ export function subscribeToFirebaseTelemetry(
         }
 
         const telemetry = normalizeTelemetry(raw, `Pi 4 - ${effectiveDoc}`, effectiveTimeout);
-        // If session/current had a fresher Pi heartbeat than devices/{doc}, reflect the fresher heartbeat without modifying telemetry metrics
-        if (sessionHeartbeatMs !== null && (!rawPiMs || sessionHeartbeatMs > rawPiMs)) {
-          const ageSec = Math.max(0, Math.floor((Date.now() - sessionHeartbeatMs) / 1000));
-          telemetry.piHeartbeatAt = new Date(sessionHeartbeatMs).toISOString();
+        // Keep telemetry.timestamp strictly bound to devices/{doc} writes; reflect fresher session heartbeat only on piHeartbeatAt
+        if (bestPiMs !== null && (!rawPiMs || bestPiMs > rawPiMs)) {
+          const hbAgeSec = Math.max(0, Math.floor((Date.now() - bestPiMs) / 1000));
+          telemetry.piHeartbeatAt = new Date(bestPiMs).toISOString();
           telemetry.piTimestampValid = true;
-          telemetry.packetAgeSeconds = ageSec;
-          telemetry.isStale = ageSec > effectiveTimeout;
+          telemetry.packetAgeSeconds = rawPiMs !== null ? Math.max(0, Math.floor((Date.now() - rawPiMs) / 1000)) : hbAgeSec;
         }
         telemetry.piSessionStatus = sessionStatus;
         if (!telemetry.piSessionId && sessionId) {
@@ -452,7 +532,12 @@ export function subscribeToFirebaseTelemetry(
             emitEvaluatedDoc(lastRawDoc);
           }
         },
-        () => {}
+        err => {
+          markQuotaExceeded(err);
+          if ((err as any)?.code === 'unavailable' || (err as any)?.code === 'resource-exhausted') {
+            onError(err);
+          }
+        }
       );
 
       // 2. Theo dõi trạng thái phiên xác thực khuôn mặt SFace của trạm Pi (bao gồm heartbeat khi WAIT_LOGIN)
@@ -462,11 +547,25 @@ export function subscribeToFirebaseTelemetry(
         snap => {
           if (snap.exists()) {
             const sData = snap.data();
-            sessionStatus = String(sData.status || 'WAIT_LOGIN');
-            sessionUid = (sData.uid as string) || null;
-            sessionHeartbeatMs = extractPiHeartbeatMs(sData);
-            sessionId = sData.sessionId || sData.session_id ? String(sData.sessionId || sData.session_id) : null;
+            const stopped = isPiStoppedSignal(sData);
+            isSessionStopped = stopped;
+            if (stopped) {
+              sessionStoppedAtMs =
+                parsePiTimestampMs(sData.updated_at ?? sData.heartbeat_at ?? sData.timestamp) ?? Date.now();
+              sessionStatus = 'STOPPED';
+              sessionUid = null;
+              sessionHeartbeatMs = null;
+              sessionId = null;
+            } else {
+              sessionStoppedAtMs = null;
+              sessionStatus = String(sData.status || 'WAIT_LOGIN');
+              sessionUid = (sData.uid as string) || null;
+              sessionHeartbeatMs = extractPiHeartbeatMs(sData);
+              sessionId = sData.sessionId || sData.session_id ? String(sData.sessionId || sData.session_id) : null;
+            }
           } else {
+            isSessionStopped = false;
+            sessionStoppedAtMs = null;
             sessionStatus = 'WAIT_LOGIN';
             sessionUid = null;
             sessionHeartbeatMs = null;
@@ -474,6 +573,21 @@ export function subscribeToFirebaseTelemetry(
           }
 
           const rawDocHeartbeat = extractPiHeartbeatMs(lastRawDoc);
+          const docStopped = isPiStoppedSignal(lastRawDoc);
+
+          if (isSessionStopped && (!rawDocHeartbeat || docStopped || !sessionStoppedAtMs || rawDocHeartbeat <= sessionStoppedAtMs + 2000)) {
+            onPiHeartbeat?.({
+              heartbeatAtMs: null,
+              telemetryTimestampMs: null,
+              sessionStatus: 'STOPPED',
+              sessionId: null,
+              source: `Pi 4 - ${effectiveDoc}/session`,
+              isStopped: true,
+            });
+            onData(buildLockedTelemetry('Đã kết thúc phiên trên Raspberry Pi 4', lastRawDoc, true));
+            return;
+          }
+
           const candidates = [rawDocHeartbeat, sessionHeartbeatMs].filter((v): v is number => v !== null && v > 0);
           const bestPiMs = candidates.length > 0 ? Math.max(...candidates) : null;
 
@@ -483,6 +597,7 @@ export function subscribeToFirebaseTelemetry(
             sessionStatus,
             sessionId,
             source: `Pi 4 - ${effectiveDoc}/session`,
+            isStopped: false,
           });
 
           if (lastRawDoc) {
@@ -498,7 +613,12 @@ export function subscribeToFirebaseTelemetry(
             );
           }
         },
-        () => {}
+        err => {
+          markQuotaExceeded(err);
+          if ((err as any)?.code === 'unavailable' || (err as any)?.code === 'resource-exhausted') {
+            onError(err);
+          }
+        }
       );
 
       // 3. Lắng nghe dữ liệu cảm biến đo đạc từ trạm Pi

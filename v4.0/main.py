@@ -367,11 +367,11 @@ class HealthSampler:
 # ============================================================
 
 class FirebasePublisher:
-    """Firestore: state events + vital changes + 60s heartbeat."""
+    """Firestore: state events + vital changes + 10s heartbeat."""
 
     EVENT_MIN_SECONDS = 1.0
     HEALTH_MIN_SECONDS = 15.0
-    HEARTBEAT_SECONDS = 60.0
+    HEARTBEAT_SECONDS = 10.0
     HR_DELTA = 3.0
     SPO2_DELTA = 1.0
     MAX_RETRY_SECONDS = 60.0
@@ -451,6 +451,8 @@ class FirebasePublisher:
             "tracking_active": False,
             "bpm": 0.0,
             "spo2": 0.0,
+            "session_id": None,
+            "session_status": state.get("session_status") or "WAIT_LOGIN",
         }
 
     def _reason(self, current, now):
@@ -553,6 +555,11 @@ class FirebasePublisher:
                 "bpm": float(state["bpm"]),
                 "heart_rate": float(state["bpm"]),
                 "spo2": float(state["spo2"]),
+                "session_id": state.get("session_id"),
+                "session_status": state.get("session_status") or ("VERIFIED" if state.get("userId") else "WAIT_LOGIN"),
+                "source": "Pi 4 - v4.0",
+                "cleared_at": None,
+                "heartbeat_at": firestore.SERVER_TIMESTAMP,
                 "timestamp": firestore.SERVER_TIMESTAMP,
             },
             merge=True,
@@ -1272,6 +1279,8 @@ def main():
                     "is_in_zone": is_in_zone, "tracking_active": tracking_active,
                     "bpm": bpm, "spo2": spo2,
                     "userId": (face_state["uid"] if face_controller and verified else None),
+                    "session_id": (face_state.get("session_id") if face_state and verified else None),
+                    "session_status": (face_state.get("status") if face_state else "VERIFIED"),
                 })
                 if tft is not None:
                     tft_health = health_for_tft(health_result) if health_allowed else {
@@ -1333,6 +1342,32 @@ def main():
             ("speaker", speaker, "stop"),
             ("publisher", publisher, "stop"),
             ("face", face_controller, "stop"),
+        ):
+            if obj is not None:
+                try:
+                    getattr(obj, method)()
+                except Exception as stop_exc:
+                    print(f"[SHUTDOWN WARNING] {name}: {stop_exc!r}", flush=True)
+        if face_controller is not None and firebase is not None:
+            try:
+                from firebase_admin import firestore as _firestore
+                firebase.doc_ref.set({
+                    "userId": None,
+                    "posture_status": STATUS_UNKNOWN,
+                    "posture_label": "Đã kết thúc phiên",
+                    "is_in_zone": False,
+                    "tracking_active": False,
+                    "bpm": 0.0,
+                    "heart_rate": 0.0,
+                    "spo2": 0.0,
+                    "session_id": None,
+                    "session_status": "STOPPED",
+                    "heartbeat_at": None,
+                    "timestamp": _firestore.SERVER_TIMESTAMP,
+                }, merge=True)
+            except Exception as stop_pub_exc:
+                print(f"[SHUTDOWN WARNING] device stopped write: {stop_pub_exc!r}", flush=True)
+        for name, obj, method in (
             ("TFT", tft, "stop"),
             ("posture", posture, "stop"),
             ("MAX30102 sampler", sampler, "stop"),

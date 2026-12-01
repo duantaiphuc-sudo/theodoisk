@@ -89,6 +89,8 @@ export function sanitizeThresholds(input: Partial<AlertThresholds> | Record<stri
     clean[key] = raw === undefined || raw === null ? fallback : Boolean(raw);
   }
 
+  clean.telemetryFreshnessSec = Math.min(clean.telemetryFreshnessSec, clean.piOfflineTimeoutSec);
+
   return clean as AlertThresholds;
 }
 

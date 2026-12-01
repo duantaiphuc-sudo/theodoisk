@@ -16,7 +16,8 @@ import {
   Image as ImageIcon,
   Bot
 } from 'lucide-react';
-import { AuthUser, MainNavTab, SupabaseConnectionConfig } from '../types';
+import { AuthUser, DeviceConnectionStatus, MainNavTab, SupabaseConnectionConfig } from '../types';
+import { deriveSystemUiStatus } from '../domain/piLiveness';
 
 interface TopNavProps {
   activeTab: MainNavTab;
@@ -26,6 +27,8 @@ interface TopNavProps {
   isPiOnline?: boolean;
   isTelemetryFresh?: boolean;
   isFaceSessionVerified?: boolean;
+  deviceConnectionStatus?: DeviceConnectionStatus;
+  isStopped?: boolean;
   isSimulating: boolean;
   toggleSimulation: () => void;
   soundEnabled: boolean;
@@ -50,6 +53,8 @@ export const TopNav: React.FC<TopNavProps> = ({
   isPiOnline,
   isTelemetryFresh = true,
   isFaceSessionVerified,
+  deviceConnectionStatus,
+  isStopped = false,
   isSimulating,
   toggleSimulation,
   soundEnabled,
@@ -66,6 +71,15 @@ export const TopNav: React.FC<TopNavProps> = ({
   onToggleChatbot
 }) => {
   const isManager = currentUser?.role === 'admin' || currentUser?.role === 'manager';
+  const systemStatus = deriveSystemUiStatus({
+    isSimulating,
+    connectionStatus: deviceConnectionStatus,
+    isFirebaseConnected: isConnected,
+    isPiOnline,
+    isTelemetryFresh,
+    isFaceSessionVerified,
+    isStopped,
+  });
 
   const tabTitles: Record<MainNavTab, { title: string; subtitle: string }> = {
     overview: {
@@ -133,35 +147,46 @@ export const TopNav: React.FC<TopNavProps> = ({
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           {/* Real-time Status Badge (separates Firebase Cloud vs Raspberry Pi 4) */}
           <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl glass-subcard text-xs text-slate-700 font-bold">
-            {isSimulating ? (
+            {systemStatus.uiStatus === 'SIMULATION' ? (
               <span className="flex items-center gap-1.5 text-amber-800 font-extrabold whitespace-nowrap">
                 <span className="relative flex h-2 w-2">
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
                 </span>
-                <span>Giả lập cục bộ</span>
+                <span>{systemStatus.topNavLabel}</span>
               </span>
-            ) : !isConnected ? (
+            ) : systemStatus.uiStatus === 'CHECKING' ? (
+              <span
+                className="flex items-center gap-1.5 text-sky-700 font-bold whitespace-nowrap"
+                title="Đang đồng bộ trạng thái kết nối Raspberry Pi 4 từ Firebase"
+              >
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-600"></span>
+                </span>
+                <span>{systemStatus.topNavLabel}</span>
+              </span>
+            ) : systemStatus.uiStatus === 'UNREACHABLE' ? (
               <span className="flex items-center gap-1.5 text-rose-700 font-semibold whitespace-nowrap">
                 <WifiOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                <span>Mất kết nối Cloud</span>
+                <span>{systemStatus.topNavLabel}</span>
               </span>
-            ) : isPiOnline === false ? (
+            ) : systemStatus.uiStatus === 'OFFLINE' ? (
               <span
                 className="flex items-center gap-1.5 text-amber-800 font-bold whitespace-nowrap"
-                title="Firebase đã kết nối, nhưng chưa nhận heartbeat mới từ Raspberry Pi 4"
+                title="Firebase đã kết nối, nhưng Raspberry Pi 4 đã dừng hoặc chưa nhận heartbeat mới"
               >
                 <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                <span>Pi 4 Ngoại tuyến</span>
+                <span>{systemStatus.topNavLabel}</span>
               </span>
-            ) : isPiOnline === true && isFaceSessionVerified === false ? (
+            ) : systemStatus.uiStatus === 'ONLINE_WAIT_FACE' ? (
               <span className="flex items-center gap-1.5 text-sky-700 font-extrabold whitespace-nowrap">
                 <span className="relative flex h-2 w-2">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-500 opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-600"></span>
                 </span>
-                <span>Pi 4 Trực tuyến • Chờ khuôn mặt</span>
+                <span>{systemStatus.topNavLabel}</span>
               </span>
-            ) : isPiOnline === true && isTelemetryFresh === false ? (
+            ) : systemStatus.uiStatus === 'ONLINE_STALE_TELEMETRY' ? (
               <span
                 className="flex items-center gap-1.5 text-amber-800 font-bold whitespace-nowrap"
                 title="Raspberry Pi 4 chưa hết ngưỡng offline nhưng dữ liệu telemetry đã quá ngưỡng tươi — bộ đếm tạm dừng"
@@ -169,7 +194,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                 <span className="relative flex h-2 w-2">
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
                 </span>
-                <span>Pi 4 • Dữ liệu gián đoạn</span>
+                <span>{systemStatus.topNavLabel}</span>
               </span>
             ) : (
               <span className="flex items-center gap-1.5 text-[#16B364] font-extrabold whitespace-nowrap">
@@ -177,7 +202,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#16B364] opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-[#16B364]"></span>
                 </span>
-                <span>{isPiOnline ? 'Pi 4 Trực tuyến' : 'Trực tuyến'}</span>
+                <span>{systemStatus.topNavLabel}</span>
               </span>
             )}
             {lastUpdate && (
