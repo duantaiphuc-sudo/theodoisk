@@ -21,10 +21,16 @@ import {
 import { 
   initializeFirebaseApp, 
   getHistoryCollectionName, 
+  checkIsQuotaExceeded,
   markQuotaExceeded,
   getAppFirestore,
   getSavedFirebaseConfig
 } from './firebase';
+import {
+  trackFirestoreOp,
+  trackListenerInit,
+  trackListenerTeardown,
+} from './firestoreDiagnostics';
 import { getSupabaseClient, getSavedSupabaseConfig, getSupabaseHeaders } from './supabaseService';
 import { getAuth } from 'firebase/auth';
 
@@ -520,6 +526,7 @@ export async function fetchUserTelemetryHistoryFromFirebase(
       }
       return [];
     } else {
+      if (checkIsQuotaExceeded()) return [];
       const db = getAppFirestore(app, config);
       const map = new Map<string, TelemetryLog>();
 
@@ -527,6 +534,7 @@ export async function fetchUserTelemetryHistoryFromFirebase(
         try {
           const userCollRef = collection(db, 'users', userId, 'history');
           const q = query(userCollRef, orderBy('timestamp', 'desc'), limit(maxRecords));
+          trackFirestoreOp('history', 'getDocs');
           const userSnap = await getDocs(q);
           if (!userSnap.empty) {
             userSnap.docs.forEach(d => {
@@ -534,28 +542,36 @@ export async function fetchUserTelemetryHistoryFromFirebase(
               map.set(item.id, item);
             });
           }
-        } catch {}
+        } catch (err) {
+          markQuotaExceeded(err, 'history');
+        }
       }
 
-      try {
-        const collRef = collection(db, histColName);
-        const q = query(collRef, orderBy('timestamp', 'desc'), limit(maxRecords));
-        const snap = await getDocs(q);
-        if (!snap.empty) {
-          snap.docs.forEach(d => {
-            const item = normalizeHistoryLog(d.id, d.data());
-            if (!lowerUid || (item.userId && item.userId.toLowerCase() === lowerUid)) {
-              map.set(item.id, item);
-            }
-          });
+      if (!checkIsQuotaExceeded()) {
+        try {
+          const collRef = collection(db, histColName);
+          const q = query(collRef, orderBy('timestamp', 'desc'), limit(maxRecords));
+          trackFirestoreOp('history', 'getDocs');
+          const snap = await getDocs(q);
+          if (!snap.empty) {
+            snap.docs.forEach(d => {
+              const item = normalizeHistoryLog(d.id, d.data());
+              if (!lowerUid || (item.userId && item.userId.toLowerCase() === lowerUid)) {
+                map.set(item.id, item);
+              }
+            });
+          }
+        } catch (err) {
+          markQuotaExceeded(err, 'history');
         }
-      } catch {}
+      }
 
       return Array.from(map.values())
         .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
         .slice(0, maxRecords);
     }
   } catch (err) {
+    markQuotaExceeded(err, 'history');
     console.warn('Không thể tải lịch sử từ Firebase:', err);
     return [];
   }
@@ -601,6 +617,9 @@ export function subscribeToFirebaseHistory(
       );
       return () => unsub();
     } else {
+      if (checkIsQuotaExceeded()) {
+        return () => {};
+      }
       const db = getAppFirestore(app, config);
       const unsubs: (() => void)[] = [];
       const cacheMap = new Map<string, TelemetryLog>();
@@ -615,10 +634,13 @@ export function subscribeToFirebaseHistory(
       if (userId) {
         const userCollRef = collection(db, 'users', userId, 'history');
         const qUser = query(userCollRef, orderBy('timestamp', 'desc'), limit(100));
+        trackListenerInit('history');
 
         const unsubUser = onSnapshot(
           qUser,
+          { includeMetadataChanges: true },
           snap => {
+            if (snap.metadata?.hasPendingWrites) return;
             snap.docs.forEach(d => {
               const item = normalizeHistoryLog(d.id, d.data());
               cacheMap.set(item.id, item);
@@ -626,19 +648,25 @@ export function subscribeToFirebaseHistory(
             broadcastMerged();
           },
           err => {
-            markQuotaExceeded(err);
+            markQuotaExceeded(err, 'history');
             onError?.(err);
           }
         );
-        unsubs.push(unsubUser);
+        unsubs.push(() => {
+          trackListenerTeardown('history');
+          unsubUser();
+        });
       }
 
       const collRef = collection(db, histColName);
       const qCentral = query(collRef, orderBy('timestamp', 'desc'), limit(100));
+      trackListenerInit('history');
 
       const unsubCentral = onSnapshot(
         qCentral,
+        { includeMetadataChanges: true },
         snap => {
+          if (snap.metadata?.hasPendingWrites) return;
           snap.docs.forEach(d => {
             const item = normalizeHistoryLog(d.id, d.data());
             const matches = 
@@ -653,17 +681,24 @@ export function subscribeToFirebaseHistory(
           broadcastMerged();
         },
         err => {
-          markQuotaExceeded(err);
+          markQuotaExceeded(err, 'history');
           onError?.(err);
         }
       );
-      unsubs.push(unsubCentral);
+      unsubs.push(() => {
+        trackListenerTeardown('history');
+        unsubCentral();
+      });
 
+      let tornDown = false;
       return () => {
+        if (tornDown) return;
+        tornDown = true;
         unsubs.forEach(u => u());
       };
     }
   } catch (error) {
+    markQuotaExceeded(error, 'history');
     onError?.(error as Error);
     return () => {};
   }
@@ -707,6 +742,10 @@ export async function clearFirebaseHistory(
     } catch {}
   }
 
+  if (checkIsQuotaExceeded() && !config.useRealtimeDb) {
+    return { success: false, deletedCount: totalDeleted };
+  }
+
   try {
     const db = getAppFirestore(app, config);
 
@@ -714,25 +753,35 @@ export async function clearFirebaseHistory(
       let count = 0;
       let loopCount = 0;
       while (loopCount < 20) {
+        if (checkIsQuotaExceeded()) break;
         loopCount++;
         let snap;
         try {
+          trackFirestoreOp('history', 'getDocs');
           snap = await getDocs(q);
-        } catch {
+        } catch (err) {
+          markQuotaExceeded(err, 'history');
           break;
         }
         if (!snap || snap.empty) break;
         try {
           const batch = writeBatch(db);
-          snap.docs.forEach(d => batch.delete(d.ref));
+          snap.docs.forEach((d: any) => batch.delete(d.ref));
+          trackFirestoreOp('history', 'deleteDoc', snap.docs.length);
           await batch.commit();
           count += snap.docs.length;
-        } catch {
+        } catch (err) {
+          markQuotaExceeded(err, 'history');
+          if (checkIsQuotaExceeded()) break;
           for (const d of snap.docs) {
+            if (checkIsQuotaExceeded()) break;
             try {
+              trackFirestoreOp('history', 'deleteDoc');
               await deleteDoc(d.ref);
               count++;
-            } catch {}
+            } catch (delErr) {
+              markQuotaExceeded(delErr, 'history');
+            }
           }
         }
         if (snap.docs.length < 200) break;
@@ -814,13 +863,27 @@ export async function deleteSingleTelemetryLogFromFirebase(
       'telemetry_logs'
     ]));
 
-    const db = getAppFirestore(app, config);
-    for (const col of targetCollections) {
-      await deleteDoc(doc(db, col, logId)).catch(() => {});
-    }
-    if (userId) {
-      await deleteDoc(doc(db, 'users', userId, 'history', logId)).catch(() => {});
-      await deleteDoc(doc(db, 'user_telemetry', userId, 'history', logId)).catch(() => {});
+    if (!checkIsQuotaExceeded()) {
+      const db = getAppFirestore(app, config);
+      for (const col of targetCollections) {
+        if (checkIsQuotaExceeded()) break;
+        trackFirestoreOp('history', 'deleteDoc');
+        await deleteDoc(doc(db, col, logId)).catch(err => {
+          markQuotaExceeded(err, 'history');
+        });
+      }
+      if (userId && !checkIsQuotaExceeded()) {
+        trackFirestoreOp('history', 'deleteDoc');
+        await deleteDoc(doc(db, 'users', userId, 'history', logId)).catch(err => {
+          markQuotaExceeded(err, 'history');
+        });
+        if (!checkIsQuotaExceeded()) {
+          trackFirestoreOp('history', 'deleteDoc');
+          await deleteDoc(doc(db, 'user_telemetry', userId, 'history', logId)).catch(err => {
+            markQuotaExceeded(err, 'history');
+          });
+        }
+      }
     }
 
     if (config.useRealtimeDb && config.databaseURL) {
@@ -834,6 +897,7 @@ export async function deleteSingleTelemetryLogFromFirebase(
       }
     }
   } catch (err) {
+    markQuotaExceeded(err, 'history');
     console.warn('Lỗi khi xóa bản ghi đơn lẻ trên Firebase:', err);
   }
 }

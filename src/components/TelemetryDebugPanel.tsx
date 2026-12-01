@@ -1,10 +1,24 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bug, ChevronDown, ChevronUp } from 'lucide-react';
-import type { CounterSource, DeviceConnectionStatus, SystemUiStatus } from '../types';
+import type {
+  AssignmentVerificationState,
+  CounterSource,
+  DeviceConnectionStatus,
+  SystemUiStatus,
+} from '../types';
+import {
+  getFirestoreDiagnosticsSnapshot,
+  subscribeFirestoreDiagnostics,
+  type FirestoreDiagnosticsSnapshot,
+  type ModuleListenerCounts,
+  type ModuleOpCounts,
+} from '../services/firestoreDiagnostics';
 
 export interface TelemetryDebugData {
   uid: string | null;
   assignedDevice: string | null;
+  assignmentVerificationState?: AssignmentVerificationState;
+  isQuotaExceeded?: boolean;
   isFirebaseConnected: boolean;
   deviceConnectionStatus?: DeviceConnectionStatus;
   systemUiStatus?: SystemUiStatus;
@@ -62,6 +76,15 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
   isOpen,
   onToggle,
 }) => {
+  const [diag, setDiag] = useState<FirestoreDiagnosticsSnapshot>(() =>
+    getFirestoreDiagnosticsSnapshot()
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    return subscribeFirestoreDiagnostics(setDiag);
+  }, [isOpen]);
+
   const nowMs = Date.now();
 
   const sourceBadgeClass =
@@ -85,6 +108,14 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
     </span>
   );
 
+  const activeListenerEntries = (Object.entries(diag.listenerCounts) as Array<
+    [string, ModuleListenerCounts]
+  >).filter(([, v]) => v.init > 0 || v.active > 0 || v.teardown > 0);
+
+  const activeOpEntries = (Object.entries(diag.opCounts) as Array<
+    [string, ModuleOpCounts]
+  >).filter(([, ops]) => (Object.values(ops) as number[]).some(n => n > 0));
+
   return (
     <div className="rounded-2xl bg-white border border-slate-200 shadow-sm overflow-hidden">
       <button
@@ -95,7 +126,7 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <Bug className="w-4 h-4 text-slate-700 shrink-0" />
           <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-            Chẩn đoán Telemetry &amp; Bộ Đếm Thời Gian (Diagnostics)
+            Chẩn đoán Telemetry &amp; Firestore Audit (Local Only)
           </span>
           <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-extrabold border whitespace-nowrap ${sourceBadgeClass}`}>
             {data.counterSource}
@@ -124,8 +155,10 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
             </div>
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
-              <span className="text-slate-600 font-medium">assignedDevice</span>
-              <span className="font-mono font-bold text-slate-900">{data.assignedDevice || 'unassigned'}</span>
+              <span className="text-slate-600 font-medium">assignedDevice / verify</span>
+              <span className="font-mono font-bold text-slate-900">
+                {data.assignedDevice || 'unassigned'} ({data.assignmentVerificationState || 'N/A'})
+              </span>
             </div>
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
@@ -134,8 +167,15 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
             </div>
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
-              <span className="text-slate-600 font-medium">isFirebaseConnected</span>
-              {boolBadge(data.isFirebaseConnected)}
+              <span className="text-slate-600 font-medium">isFirebaseConnected / Quota</span>
+              <span className="flex items-center gap-1.5">
+                {boolBadge(data.isFirebaseConnected)}
+                {data.isQuotaExceeded && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                    QUOTA
+                  </span>
+                )}
+              </span>
             </div>
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
@@ -234,7 +274,7 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
 
             {(data.listenerInitCount !== undefined || data.listenerTeardownCount !== undefined) && (
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
-                <span className="text-slate-600 font-medium">Listener init / teardown</span>
+                <span className="text-slate-600 font-medium">Telemetry listener init / down</span>
                 <span className="font-mono font-bold text-slate-900">
                   {data.listenerInitCount ?? 0} / {data.listenerTeardownCount ?? 0}
                 </span>
@@ -277,8 +317,119 @@ export const TelemetryDebugPanel: React.FC<TelemetryDebugPanelProps> = ({
               </div>
             )}
           </div>
+
+          {/* Firestore Audit & Loop Diagnostics (Local Memory Only) */}
+          <div className="pt-2 border-t border-slate-200 space-y-2.5">
+            <div className="font-bold text-slate-800 uppercase tracking-wider text-[11px]">
+              Firestore Read/Write &amp; Assignment Audit (Local Only)
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">setCurrentUserCount</span>
+                <span className="font-mono font-bold text-slate-900">{diag.setCurrentUserCount}</span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">presenceWrite (ok / skip)</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {diag.presenceWriteCount} / {diag.presenceSkippedCount}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">profileSync (ok / skip)</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {diag.profileSyncCount} / {diag.profileSyncSkippedCount}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">Firestore reads / writes</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {diag.totalReads} / {diag.totalWrites}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">Assignment source / flags</span>
+                <span className="font-mono font-bold text-slate-900 truncate max-w-[180px]" title={diag.currentAssignmentMeta.reason}>
+                  {diag.currentAssignmentMeta.source} (P:{String(diag.currentAssignmentMeta.hasPendingWrites)}, C:{String(diag.currentAssignmentMeta.fromCache)})
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-slate-600 font-medium">quotaExceededCount</span>
+                <span className="font-mono font-bold text-slate-900">{diag.quotaExceededCount}</span>
+              </div>
+            </div>
+
+            {diag.lastFirestoreError && (
+              <div className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 font-mono text-[11px]">
+                Last Firestore Error [{diag.lastFirestoreError.module}]: {diag.lastFirestoreError.code} — {diag.lastFirestoreError.message}
+              </div>
+            )}
+
+            {activeListenerEntries.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[11px] font-bold text-slate-700 mb-1.5">
+                  Listeners theo module (active / init / teardown):
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {activeListenerEntries.map(([mod, c]) => (
+                    <span
+                      key={mod}
+                      className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono text-[11px] text-slate-800"
+                    >
+                      {mod}: {c.active}/{c.init}/{c.teardown}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {activeOpEntries.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[11px] font-bold text-slate-700 mb-1.5">
+                  Ops theo module:
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {activeOpEntries.map(([mod, ops]) => {
+                    const summary = (Object.entries(ops) as Array<[string, number]>)
+                      .filter(([, n]) => n > 0)
+                      .map(([op, n]) => `${op}:${n}`)
+                      .join(' ');
+                    return (
+                      <span
+                        key={mod}
+                        className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono text-[11px] text-slate-800"
+                      >
+                        {mod} [{summary}]
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {diag.assignmentHistory.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                <div className="text-[11px] font-bold text-slate-700">
+                  Lịch sử chuyển trạng thái device/deviceId (mới nhất trước):
+                </div>
+                <div className="max-h-36 overflow-y-auto space-y-1 font-mono text-[10px]">
+                  {diag.assignmentHistory.slice(0, 8).map((ev, idx) => (
+                    <div key={`${ev.timestampMs}-${idx}`} className="text-slate-700">
+                      [{new Date(ev.timestampMs).toLocaleTimeString('vi-VN', { hour12: false })}] {ev.source} ({ev.verificationState}) dev:{ev.beforeDevice || '""'}→{ev.afterDevice || '""'} devId:{ev.beforeDeviceId || '""'}→{ev.afterDeviceId || '""'} P:{String(ev.hasPendingWrites)} C:{String(ev.fromCache)} • {ev.reason}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
   );
 };
+

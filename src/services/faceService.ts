@@ -1,5 +1,12 @@
 import { doc, getDoc, setDoc, deleteDoc, serverTimestamp, getFirestore } from 'firebase/firestore';
-import { initializeFirebaseApp, getSavedFirebaseConfig, getAppFirestore } from './firebase';
+import {
+  initializeFirebaseApp,
+  getSavedFirebaseConfig,
+  getAppFirestore,
+  checkIsQuotaExceeded,
+  markQuotaExceeded,
+} from './firebase';
+import { trackFirestoreOp } from './firestoreDiagnostics';
 import { FaceTemplate, AuthUser } from '../types';
 
 const SNAPSHOT_STORAGE_PREFIX = 'theodoisk_face_snapshot_';
@@ -19,7 +26,7 @@ export interface FaceTemplateStatus {
  * Kiểm tra chi tiết trạng thái mẫu khuôn mặt: đã có vector 128D hay chỉ có ảnh chụp
  */
 export async function checkFaceTemplateStatus(userId: string): Promise<FaceTemplateStatus> {
-  if (!userId) {
+  if (!userId || checkIsQuotaExceeded()) {
     return { hasDoc: false, hasVector: false, hasImage: false, vectorDim: 0, model: '', enabled: false };
   }
 
@@ -28,6 +35,7 @@ export async function checkFaceTemplateStatus(userId: string): Promise<FaceTempl
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const docRef = doc(db, 'face_templates', userId);
+    trackFirestoreOp('face', 'getDoc');
     const snap = await getDoc(docRef);
 
     if (snap.exists()) {
@@ -48,6 +56,7 @@ export async function checkFaceTemplateStatus(userId: string): Promise<FaceTempl
       };
     }
   } catch (err) {
+    markQuotaExceeded(err, 'face');
     console.warn('Lỗi kiểm tra chi tiết mẫu khuôn mặt từ Firestore:', err);
   }
 
@@ -75,7 +84,7 @@ export async function checkHasFaceTemplate(userId: string): Promise<boolean> {
  * Lấy dữ liệu mẫu khuôn mặt của tài khoản
  */
 export async function fetchFaceTemplate(userId: string): Promise<FaceTemplate | null> {
-  if (!userId) return null;
+  if (!userId || checkIsQuotaExceeded()) return null;
   let templateData: Partial<FaceTemplate> | null = null;
 
   try {
@@ -83,6 +92,7 @@ export async function fetchFaceTemplate(userId: string): Promise<FaceTemplate | 
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const docRef = doc(db, 'face_templates', userId);
+    trackFirestoreOp('face', 'getDoc');
     const snap = await getDoc(docRef);
 
     if (snap.exists()) {
@@ -100,6 +110,7 @@ export async function fetchFaceTemplate(userId: string): Promise<FaceTemplate | 
       };
     }
   } catch (err) {
+    markQuotaExceeded(err, 'face');
     console.warn('Lỗi tải mẫu khuôn mặt từ Firestore:', err);
   }
 
@@ -113,12 +124,13 @@ export async function fetchFaceTemplate(userId: string): Promise<FaceTemplate | 
   // chỉ kiểm tra xem users/{userId} có lưu ảnh trích xuất chuyên dụng `faceSnapshot` hay không.
   // Tuyệt đối không lấy `avatar` (ảnh đại diện cá nhân)!
   let faceImage = templateData.image || templateData.snapshot;
-  if (!faceImage) {
+  if (!faceImage && !checkIsQuotaExceeded()) {
     try {
       const config = getSavedFirebaseConfig();
       const app = initializeFirebaseApp(config);
       const db = getFirestore(app);
       const userRef = doc(db, 'users', userId);
+      trackFirestoreOp('users', 'getDoc');
       const userSnap = await getDoc(userRef);
       if (userSnap.exists()) {
         const udata = userSnap.data();
@@ -126,7 +138,9 @@ export async function fetchFaceTemplate(userId: string): Promise<FaceTemplate | 
           faceImage = udata.faceSnapshot;
         }
       }
-    } catch {}
+    } catch (err) {
+      markQuotaExceeded(err, 'users');
+    }
   }
 
   return {
@@ -150,12 +164,13 @@ export async function saveFaceTemplate(
   embedding: number[],
   model: string = 'opencv_sface_2021dec'
 ): Promise<boolean> {
-  if (!userId || !Array.isArray(embedding) || embedding.length === 0) return false;
+  if (!userId || !Array.isArray(embedding) || embedding.length === 0 || checkIsQuotaExceeded()) return false;
   try {
     const config = getSavedFirebaseConfig();
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const docRef = doc(db, 'face_templates', userId);
+    trackFirestoreOp('face', 'setDoc');
     await setDoc(docRef, {
       userId,
       model,
@@ -167,6 +182,7 @@ export async function saveFaceTemplate(
     }, { merge: true });
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'face');
     console.error('Lỗi lưu mẫu khuôn mặt:', err);
     return false;
   }
@@ -197,6 +213,10 @@ export async function saveFaceSnapshot(
     console.warn('Lỗi lưu ảnh vào localStorage:', e);
   }
 
+  if (checkIsQuotaExceeded()) {
+    return true;
+  }
+
   // Lưu lên Firestore
   try {
     const config = getSavedFirebaseConfig();
@@ -205,6 +225,7 @@ export async function saveFaceSnapshot(
 
     // 1. Lưu vào face_templates
     const docRef = doc(db, 'face_templates', userId);
+    trackFirestoreOp('face', 'setDoc');
     await setDoc(docRef, {
       userId,
       model,
@@ -219,6 +240,7 @@ export async function saveFaceSnapshot(
     try {
       const usersDb = getFirestore(app);
       const userRef = doc(usersDb, 'users', userId);
+      trackFirestoreOp('users', 'getDoc');
       const userSnap = await getDoc(userRef);
       const userUpdate: Record<string, any> = {
         faceSnapshot: imageBase64,
@@ -228,13 +250,16 @@ export async function saveFaceSnapshot(
       if (userSnap.exists() && !userSnap.data()?.avatar) {
         userUpdate.avatar = imageBase64;
       }
+      trackFirestoreOp('users', 'setDoc');
       await setDoc(userRef, userUpdate, { merge: true });
     } catch (userSyncErr) {
+      markQuotaExceeded(userSyncErr, 'users');
       console.warn('Cảnh báo đồng bộ avatar user:', userSyncErr);
     }
 
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'face');
     console.error('Lỗi lưu ảnh chụp khuôn mặt lên Firestore:', err);
     // Vẫn trả về true nếu đã lưu thành công vào localStorage
     return true;
@@ -250,25 +275,32 @@ export async function deleteFaceTemplate(userId: string): Promise<boolean> {
     localStorage.removeItem(SNAPSHOT_STORAGE_PREFIX + userId);
   } catch {}
 
+  if (checkIsQuotaExceeded()) return false;
+
   try {
     const config = getSavedFirebaseConfig();
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const docRef = doc(db, 'face_templates', userId);
+    trackFirestoreOp('face', 'deleteDoc');
     await deleteDoc(docRef);
 
     try {
       const usersDb = getFirestore(app);
       const userRef = doc(usersDb, 'users', userId);
+      trackFirestoreOp('users', 'setDoc');
       await setDoc(userRef, {
         hasFaceEnrolled: false,
         faceSnapshot: null,
         updatedAt: new Date().toISOString()
       }, { merge: true });
-    } catch {}
+    } catch (err) {
+      markQuotaExceeded(err, 'users');
+    }
 
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'face');
     console.error('Lỗi xóa mẫu khuôn mặt:', err);
     return false;
   }

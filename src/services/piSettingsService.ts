@@ -1,7 +1,18 @@
 import { getAuth, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc, getDocFromServer, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import type { AlertThresholds, TimeCalculations } from '../types';
-import { initializeFirebaseApp, getAppFirestore, getSavedFirebaseConfig } from './firebase';
+import {
+  initializeFirebaseApp,
+  getAppFirestore,
+  getSavedFirebaseConfig,
+  checkIsQuotaExceeded,
+  markQuotaExceeded,
+} from './firebase';
+import {
+  trackFirestoreOp,
+  trackListenerInit,
+  trackListenerTeardown,
+} from './firestoreDiagnostics';
 import {
   DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
   DEFAULT_TELEMETRY_FRESHNESS_SEC,
@@ -118,6 +129,13 @@ export interface PiSettingsServerMeta {
 }
 
 export async function fetchPiSettingsWithMeta(uid: string): Promise<PiSettingsServerMeta> {
+  if (checkIsQuotaExceeded()) {
+    return {
+      settings: { ...DEFAULT_PI_THRESHOLDS },
+      existsOnServer: false,
+      missingKeys: [...REQUIRED_SCHEMA_KEYS],
+    };
+  }
   const config = getSavedFirebaseConfig();
   const app = initializeFirebaseApp(config);
   const auth = getAuth(app);
@@ -136,8 +154,13 @@ export async function fetchPiSettingsWithMeta(uid: string): Promise<PiSettingsSe
 
   let snap;
   try {
+    trackFirestoreOp('settings', 'getDoc');
     snap = await getDocFromServer(docRef);
-  } catch {
+  } catch (serverErr) {
+    if (markQuotaExceeded(serverErr, 'settings')) {
+      throw serverErr;
+    }
+    trackFirestoreOp('settings', 'getDoc');
     snap = await getDoc(docRef);
   }
 
@@ -173,11 +196,15 @@ export async function fetchPiSettings(uid: string): Promise<AlertThresholds> {
 }
 
 export async function savePiSettings(uid: string, input: AlertThresholds, allowAdminOverride = false) {
+  if (checkIsQuotaExceeded()) {
+    throw new Error('Firebase đã vượt hạn mức — Tạm dừng đồng bộ');
+  }
   const db = await getAuthorizedDb(uid, allowAdminOverride);
   const cleanPayload = sanitizeThresholds(input);
   const docRef = doc(db, 'users', uid, 'preferences', 'office_health');
 
   try {
+    trackFirestoreOp('settings', 'setDoc');
     await setDoc(
       docRef,
       {
@@ -189,6 +216,7 @@ export async function savePiSettings(uid: string, input: AlertThresholds, allowA
     );
     backfilledDocKeys.add(uid);
   } catch (err: any) {
+    markQuotaExceeded(err, 'settings');
     const code = err?.code || '';
     if (code === 'permission-denied') {
       throw new Error(
@@ -204,26 +232,43 @@ export function watchPiSettings(
   onData: (settings: Partial<AlertThresholds>) => void,
   onError: (error: Error) => void,
 ) {
+  if (!uid || checkIsQuotaExceeded()) return () => {};
   const cfg = getSavedFirebaseConfig();
   const app = initializeFirebaseApp(cfg);
   const auth = getAuth(app);
   let unwatch: (() => void) | null = null;
+  let listenerTracked = false;
+  const cleanupSettingsWatch = () => {
+    if (unwatch) {
+      unwatch();
+      unwatch = null;
+    }
+    if (listenerTracked) {
+      listenerTracked = false;
+      trackListenerTeardown('settings');
+    }
+  };
   const unwatchAuth = onAuthStateChanged(
     auth,
     user => {
-      unwatch?.();
-      unwatch = null;
-      if (user?.uid !== uid) return;
+      cleanupSettingsWatch();
+      if (user?.uid !== uid || checkIsQuotaExceeded()) return;
       const db = getAppFirestore(app, cfg);
       const docRef = doc(db, 'users', uid, 'preferences', 'office_health');
+      trackListenerInit('settings');
+      listenerTracked = true;
 
       unwatch = onSnapshot(
         docRef,
+        { includeMetadataChanges: true },
         snap => {
+          if (snap.metadata?.hasPendingWrites) return;
+          const fromCache = Boolean(snap.metadata?.fromCache);
           if (!snap.exists()) {
             onData({ ...DEFAULT_PI_THRESHOLDS });
-            if (!backfilledDocKeys.has(uid)) {
+            if (!fromCache && !backfilledDocKeys.has(uid) && !checkIsQuotaExceeded()) {
               backfilledDocKeys.add(uid);
+              trackFirestoreOp('settings', 'setDoc');
               setDoc(
                 docRef,
                 {
@@ -233,6 +278,7 @@ export function watchPiSettings(
                 },
                 { merge: true }
               ).catch(err => {
+                markQuotaExceeded(err, 'settings');
                 backfilledDocKeys.delete(uid);
                 console.warn('[PI SETTINGS] Auto-init Firestore office_health skipped:', err?.message || err);
               });
@@ -249,8 +295,14 @@ export function watchPiSettings(
           }
 
           // Tự động bổ sung các field mới (vd: biometricReminderSec) lên Firestore để Pi đọc được ngay
-          if (Object.keys(missingPatch).length > 0 && !backfilledDocKeys.has(uid)) {
+          if (
+            !fromCache &&
+            Object.keys(missingPatch).length > 0 &&
+            !backfilledDocKeys.has(uid) &&
+            !checkIsQuotaExceeded()
+          ) {
             backfilledDocKeys.add(uid);
+            trackFirestoreOp('settings', 'setDoc');
             setDoc(
               docRef,
               {
@@ -260,6 +312,7 @@ export function watchPiSettings(
               },
               { merge: true }
             ).catch(err => {
+              markQuotaExceeded(err, 'settings');
               backfilledDocKeys.delete(uid);
               console.warn('[PI SETTINGS] Auto-backfill Firestore office_health skipped:', err?.message || err);
             });
@@ -267,13 +320,19 @@ export function watchPiSettings(
 
           onData(sanitizeThresholds(rawData));
         },
-        err => onError(err)
+        err => {
+          markQuotaExceeded(err, 'settings');
+          onError(err);
+        }
       );
     },
-    err => onError(err)
+    err => {
+      markQuotaExceeded(err, 'settings');
+      onError(err);
+    }
   );
   return () => {
-    unwatch?.();
+    cleanupSettingsWatch();
     unwatchAuth();
   };
 }
@@ -293,22 +352,40 @@ export function watchPiTimeStats(
   onData: (snap: PiTimeSnapshot | null) => void,
   onError: (error: Error) => void
 ) {
+  if (!uid || checkIsQuotaExceeded()) return () => {};
   const cfg = getSavedFirebaseConfig();
   const app = initializeFirebaseApp(cfg);
   const auth = getAuth(app);
   let unwatch: (() => void) | null = null;
+  let listenerTracked = false;
+  const cleanupTimeWatch = () => {
+    if (unwatch) {
+      unwatch();
+      unwatch = null;
+    }
+    if (listenerTracked) {
+      listenerTracked = false;
+      trackListenerTeardown('timeStats');
+    }
+  };
   const unwatchAuth = onAuthStateChanged(
     auth,
     user => {
-      unwatch?.();
-      unwatch = null;
-      if (user?.uid !== uid) return;
+      cleanupTimeWatch();
+      if (user?.uid !== uid || checkIsQuotaExceeded()) return;
       const db = getAppFirestore(app, cfg);
+      trackListenerInit('timeStats');
+      listenerTracked = true;
       unwatch = onSnapshot(
         doc(db, 'office_health_time', uid),
+        { includeMetadataChanges: true },
         snap => {
+          if (snap.metadata?.hasPendingWrites) return;
+          const fromCache = Boolean(snap.metadata?.fromCache);
           if (!snap.exists()) {
-            onData(null);
+            if (!fromCache) {
+              onData(null);
+            }
             return;
           }
           const d = snap.data() as Record<string, any>;
@@ -356,13 +433,19 @@ export function watchPiTimeStats(
             },
           });
         },
-        err => onError(err)
+        err => {
+          markQuotaExceeded(err, 'timeStats');
+          onError(err);
+        }
       );
     },
-    err => onError(err)
+    err => {
+      markQuotaExceeded(err, 'timeStats');
+      onError(err);
+    }
   );
   return () => {
-    unwatch?.();
+    cleanupTimeWatch();
     unwatchAuth();
   };
 }

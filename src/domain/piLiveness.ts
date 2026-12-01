@@ -790,6 +790,7 @@ export interface DerivedSystemUiStatus {
 
 export function deriveSystemUiStatus(params: {
   isSimulating: boolean;
+  isQuotaExceeded?: boolean;
   connectionStatus?: DeviceConnectionStatus;
   isFirebaseConnected?: boolean;
   isPiOnline?: boolean;
@@ -808,6 +809,21 @@ export function deriveSystemUiStatus(params: {
       bannerTitle: 'Chế độ giả lập Pi 4 đang bật',
       bannerBadge: 'SIM',
       shouldFreezeTimers: false,
+      isWaitLogin: false,
+      tone: 'amber',
+    };
+  }
+
+  if (params.isQuotaExceeded) {
+    return {
+      uiStatus: 'QUOTA_EXCEEDED',
+      connectionStatus: 'UNREACHABLE',
+      shortBadge: 'QUOTA',
+      topNavLabel: 'Hết hạn mức Firebase',
+      sidebarLabel: 'Tạm dừng Cloud',
+      bannerTitle: 'Firebase đã vượt hạn mức — Tạm dừng đồng bộ',
+      bannerBadge: 'Tạm dừng đồng bộ (Quota)',
+      shouldFreezeTimers: true,
       isWaitLogin: false,
       tone: 'amber',
     };

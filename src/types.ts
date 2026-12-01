@@ -41,12 +41,28 @@ export type DeviceConnectionStatus = 'CHECKING' | 'ONLINE' | 'OFFLINE' | 'UNREAC
 
 export type SystemUiStatus =
   | 'SIMULATION'
+  | 'QUOTA_EXCEEDED'
   | 'CHECKING'
   | 'UNREACHABLE'
   | 'OFFLINE'
   | 'ONLINE_WAIT_FACE'
   | 'ONLINE_STALE_TELEMETRY'
   | 'ONLINE_MONITORING';
+
+export type AssignmentVerificationState =
+  | 'CHECKING'
+  | 'VERIFIED'
+  | 'UNVERIFIED_CACHE'
+  | 'UNVERIFIED_ERROR'
+  | 'UNASSIGNED';
+
+export type MutationSource =
+  | 'SERVER'
+  | 'CACHE'
+  | 'PENDING_WRITE'
+  | 'ADMIN_ACTION'
+  | 'LOCAL_STORAGE'
+  | 'QUOTA_GUARD';
 
 export type UserRole = 'admin' | 'manager' | 'employee';
 

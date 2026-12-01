@@ -6,9 +6,18 @@
  */
 import { getAuth } from 'firebase/auth';
 import { doc, getFirestore, runTransaction, serverTimestamp } from 'firebase/firestore';
-import { initializeFirebaseApp, getSavedFirebaseConfig } from './firebase';
+import {
+  initializeFirebaseApp,
+  getSavedFirebaseConfig,
+  checkIsQuotaExceeded,
+  markQuotaExceeded,
+} from './firebase';
+import { trackFirestoreOp } from './firestoreDiagnostics';
 
 export async function assignDeviceToUser(uid: string, deviceId: string): Promise<void> {
+  if (checkIsQuotaExceeded()) {
+    throw new Error('Firebase đã vượt hạn mức — Tạm dừng đồng bộ');
+  }
   const config = getSavedFirebaseConfig();
   const app = initializeFirebaseApp(config);
   const auth = getAuth(app);
@@ -31,83 +40,89 @@ export async function assignDeviceToUser(uid: string, deviceId: string): Promise
   const newAssignmentRef = cleanDevice
     ? doc(db, 'devices', cleanDevice, 'assignment', 'current') : null;
 
-  await runTransaction(db, async transaction => {
-    // Read EVERYTHING first; Firestore transactions do not allow reads after writes.
-    const currentUserSnap = await transaction.get(currentUserRef);
-    if (!isAdmin && currentUserSnap.exists()) {
-      const curData = currentUserSnap.data();
-      if (curData.role === 'admin') {
-        isAdmin = true;
+  trackFirestoreOp('assignment', 'transaction');
+  try {
+    await runTransaction(db, async transaction => {
+      // Read EVERYTHING first; Firestore transactions do not allow reads after writes.
+      const currentUserSnap = await transaction.get(currentUserRef);
+      if (!isAdmin && currentUserSnap.exists()) {
+        const curData = currentUserSnap.data();
+        if (curData.role === 'admin') {
+          isAdmin = true;
+        }
       }
-    }
-    if (!isAdmin) {
-      throw new Error('Chỉ quản trị viên có quyền hạn quản trị được chuyển thiết bị.');
-    }
+      if (!isAdmin) {
+        throw new Error('Chỉ quản trị viên có quyền hạn quản trị được chuyển thiết bị.');
+      }
 
-    const targetUserSnap = await transaction.get(targetUserRef);
-    if (!targetUserSnap.exists()) throw new Error('Tài khoản nhận thiết bị không tồn tại.');
-    const userInfo = targetUserSnap.data();
-    const oldDevice = String(userInfo.deviceId || userInfo.device || '');
-    const oldAssignmentRef = oldDevice && oldDevice !== cleanDevice
-      ? doc(db, 'devices', oldDevice, 'assignment', 'current') : null;
-    const nextAssignmentSnap = newAssignmentRef
-      ? await transaction.get(newAssignmentRef) : null;
-    const previousAssignmentSnap = oldAssignmentRef
-      ? await transaction.get(oldAssignmentRef) : null;
-    const previousUid = String(nextAssignmentSnap?.data()?.uid || '');
-    const previousUserRef = previousUid && previousUid !== uid
-      ? doc(db, 'users', previousUid) : null;
-    const previousUserSnap = previousUserRef
-      ? await transaction.get(previousUserRef) : null;
+      const targetUserSnap = await transaction.get(targetUserRef);
+      if (!targetUserSnap.exists()) throw new Error('Tài khoản nhận thiết bị không tồn tại.');
+      const userInfo = targetUserSnap.data();
+      const oldDevice = String(userInfo.deviceId || userInfo.device || '');
+      const oldAssignmentRef = oldDevice && oldDevice !== cleanDevice
+        ? doc(db, 'devices', oldDevice, 'assignment', 'current') : null;
+      const nextAssignmentSnap = newAssignmentRef
+        ? await transaction.get(newAssignmentRef) : null;
+      const previousAssignmentSnap = oldAssignmentRef
+        ? await transaction.get(oldAssignmentRef) : null;
+      const previousUid = String(nextAssignmentSnap?.data()?.uid || '');
+      const previousUserRef = previousUid && previousUid !== uid
+        ? doc(db, 'users', previousUid) : null;
+      const previousUserSnap = previousUserRef
+        ? await transaction.get(previousUserRef) : null;
 
-    // Clear the target's previous device, only if still owned by this UID.
-    if (oldAssignmentRef && previousAssignmentSnap?.data()?.uid === uid) {
-      transaction.delete(oldAssignmentRef);
-      const oldSessionRef = doc(db, 'devices', oldDevice, 'session', 'current');
-      transaction.set(oldSessionRef, {
-        status: 'WAIT_LOGIN',
-        uid: null,
-        assignment_id: null,
-        reason: 'UNASSIGNED',
-        updated_at: serverTimestamp()
-      }, { merge: true });
-    }
-    // Unpair the previous user of the newly chosen Pi atomically.
-    if (previousUserRef && previousUserSnap?.exists()) {
-      const old = previousUserSnap.data();
-      if (old.deviceId === cleanDevice || old.device === cleanDevice) {
-        transaction.update(previousUserRef, {
-          deviceId: '', device: '', updatedAt: new Date().toISOString(),
+      // Clear the target's previous device, only if still owned by this UID.
+      if (oldAssignmentRef && previousAssignmentSnap?.data()?.uid === uid) {
+        transaction.delete(oldAssignmentRef);
+        const oldSessionRef = doc(db, 'devices', oldDevice, 'session', 'current');
+        transaction.set(oldSessionRef, {
+          status: 'WAIT_LOGIN',
+          uid: null,
+          assignment_id: null,
+          reason: 'UNASSIGNED',
+          updated_at: serverTimestamp()
+        }, { merge: true });
+      }
+      // Unpair the previous user of the newly chosen Pi atomically.
+      if (previousUserRef && previousUserSnap?.exists()) {
+        const old = previousUserSnap.data();
+        if (old.deviceId === cleanDevice || old.device === cleanDevice) {
+          transaction.update(previousUserRef, {
+            deviceId: '', device: '', updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+      // Every assignment gets a NEW revision/token, including A -> A reassignment.
+      // This prevents a delayed command from a previous assignment opening a session.
+      if (newAssignmentRef) {
+        const newAssignmentId = crypto.randomUUID();
+        transaction.set(newAssignmentRef, {
+          uid,
+          device_id: cleanDevice,
+          assignment_id: newAssignmentId,
+          assigned_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+          status: 'ACTIVE'
         });
-      }
-    }
-    // Every assignment gets a NEW revision/token, including A -> A reassignment.
-    // This prevents a delayed command from a previous assignment opening a session.
-    if (newAssignmentRef) {
-      const newAssignmentId = crypto.randomUUID();
-      transaction.set(newAssignmentRef, {
-        uid,
-        device_id: cleanDevice,
-        assignment_id: newAssignmentId,
-        assigned_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-        status: 'ACTIVE'
-      });
 
-      const sessionRef = doc(db, 'devices', cleanDevice, 'session', 'current');
-      transaction.set(sessionRef, {
-        status: 'WAIT_LOGIN',
-        uid,
-        assignment_id: newAssignmentId,
-        progress: '',
-        reason: 'ASSIGNED',
-        updated_at: serverTimestamp()
-      }, { merge: true });
-    }
-    transaction.update(targetUserRef, {
-      device: cleanDevice,
-      deviceId: cleanDevice,
-      updatedAt: new Date().toISOString(),
+        const sessionRef = doc(db, 'devices', cleanDevice, 'session', 'current');
+        transaction.set(sessionRef, {
+          status: 'WAIT_LOGIN',
+          uid,
+          assignment_id: newAssignmentId,
+          progress: '',
+          reason: 'ASSIGNED',
+          updated_at: serverTimestamp()
+        }, { merge: true });
+      }
+      transaction.update(targetUserRef, {
+        device: cleanDevice,
+        deviceId: cleanDevice,
+        updatedAt: new Date().toISOString(),
+      });
     });
-  });
+  } catch (err) {
+    markQuotaExceeded(err, 'assignment');
+    throw err;
+  }
 }

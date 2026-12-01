@@ -9,7 +9,8 @@ import {
   UserTaskNotification,
   MainNavTab,
   CounterSource,
-  DeviceConnectionStatus
+  DeviceConnectionStatus,
+  AssignmentVerificationState
 } from './types';
 import { 
   getSavedFirebaseConfig, 
@@ -26,6 +27,10 @@ import {
   updateUserRealtimePresence,
   checkIsQuotaExceeded,
   onQuotaExceededChange,
+  attemptQuotaRecovery,
+  getAppFirestore,
+  markQuotaExceeded,
+  releasePresenceLeaderLock,
   initializeFirebaseApp
 } from './services/firebase';
 import {
@@ -50,8 +55,20 @@ import {
   shouldTriggerAbsentAudio,
   tryAcquireFallbackTickLock,
 } from './domain/piLiveness';
-import { getFirestore, doc, onSnapshot } from 'firebase/firestore';
-import { getCurrentUser, saveCurrentUser, logout, fetchAllUsers, isUserAdmin, refreshCurrentUserClaims } from './services/authService';
+import {
+  reconcileUserProfileSnapshot,
+  resolveSnapshotMutationSource,
+  type AuthoritativeAssignmentRecord,
+} from './domain/deviceAssignmentSync';
+import {
+  trackFirestoreOp,
+  trackListenerInit,
+  trackListenerTeardown,
+  trackSetCurrentUser,
+  recordAssignmentTransition,
+} from './services/firestoreDiagnostics';
+import { doc, getDoc, getDocFromServer, onSnapshot } from 'firebase/firestore';
+import { getCurrentUser, saveCurrentUserLocal, logout, fetchAllUsers, isUserAdmin, refreshCurrentUserClaims } from './services/authService';
 import { 
   playAlertChime, 
   playErgonomicVoiceAlert,
@@ -153,9 +170,21 @@ export default function App() {
   const [simPostureMode, setSimPostureMode] = useState<SimPostureScenario>('auto');
   const [lastUpdate, setLastUpdate] = useState<string | null>(null);
 
+  const [assignmentVerificationState, setAssignmentVerificationState] = useState<AssignmentVerificationState>(() =>
+    (getCurrentUser()?.deviceId || getCurrentUser()?.device || '').trim() ? 'CHECKING' : 'UNASSIGNED'
+  );
+  const authoritativeCheckCacheRef = useRef<{
+    uid: string;
+    deviceId: string;
+    record: AuthoritativeAssignmentRecord;
+    checkedAtMs: number;
+  } | null>(null);
+
   useEffect(() => {
     refreshCurrentUserClaims().then(updated => {
-      if (updated && updated.role !== currentUser?.role) {
+      if (updated && updated.role !== currentUserRef.current?.role) {
+        saveCurrentUserLocal(updated);
+        trackSetCurrentUser();
         setCurrentUser(updated);
       }
     }).catch(() => {});
@@ -165,11 +194,15 @@ export default function App() {
     if (currentUser && selectedHistoryAccount !== currentUser.id) {
       setSelectedHistoryAccount(currentUser.id);
     }
-  }, [currentUser, selectedHistoryAccount]);
+  }, [currentUser?.id, selectedHistoryAccount]);
 
   const handleLoginSuccess = (user: AuthUser) => {
+    authoritativeCheckCacheRef.current = null;
+    saveCurrentUserLocal(user);
+    trackSetCurrentUser();
     setCurrentUser(user);
-    saveCurrentUser(user);
+    const hasDev = Boolean((user.deviceId || user.device || '').trim());
+    setAssignmentVerificationState(hasDev ? 'CHECKING' : 'UNASSIGNED');
     setSelectedHistoryAccount(user.id);
 
     // Tự động tính toán và áp dụng ngưỡng y tế thích ứng theo hồ sơ (Nam/Nữ, Tuổi, Bệnh nền)
@@ -180,7 +213,7 @@ export default function App() {
       });
     } catch {}
 
-    if (firebaseConfig.autoConnect) {
+    if (firebaseConfig.autoConnect && !checkIsQuotaExceeded()) {
       lastUserPresenceWriteAtRef.current = Date.now();
       updateUserRealtimePresence(firebaseConfig, user.id, {
         isOnline: true,
@@ -192,7 +225,7 @@ export default function App() {
         bpm: 0,
         spo2: 0,
         hasAlert: false
-      }).catch(() => {});
+      }, { force: true, tabId: tabIdRef.current }).catch(() => {});
     }
   };
 
@@ -210,6 +243,8 @@ export default function App() {
     isFaceSessionVerifiedRef.current = false;
     faceSessionIdRef.current = null;
     setPiSessionId(null);
+    authoritativeCheckCacheRef.current = null;
+    setAssignmentVerificationState('UNASSIGNED');
 
     if (currentUser) {
       lastUserPresenceWriteAtRef.current = Date.now();
@@ -221,7 +256,8 @@ export default function App() {
         bpm: 0,
         spo2: 0,
         sittingMinutes: 0
-      }).catch(() => {});
+      }, { force: true, tabId: tabIdRef.current }).catch(() => {});
+      releasePresenceLeaderLock(currentUser.id, tabIdRef.current);
     }
     logout();
     setCurrentUser(null);
@@ -232,12 +268,42 @@ export default function App() {
   const [isClearingFirebase, setIsClearingFirebase] = useState(false);
   const [clearNotice, setClearNotice] = useState<string | null>(null);
   const [isQuotaExceeded, setIsQuotaExceeded] = useState<boolean>(() => checkIsQuotaExceeded());
+  const [isRecoveringQuota, setIsRecoveringQuota] = useState<boolean>(false);
+  const [quotaRecoveryNotice, setQuotaRecoveryNotice] = useState<string | null>(null);
 
   useEffect(() => {
     return onQuotaExceededChange((exceeded) => {
       setIsQuotaExceeded(exceeded);
+      if (exceeded) {
+        setAssignmentVerificationState(prev => (prev === 'UNASSIGNED' ? 'UNASSIGNED' : 'UNVERIFIED_ERROR'));
+      }
     });
   }, []);
+
+  const handleManualQuotaRecovery = useCallback(async () => {
+    const uid = currentUserRef.current?.id;
+    const cfg = firebaseConfigRef.current;
+    if (!uid || isRecoveringQuota) return;
+    setIsRecoveringQuota(true);
+    setQuotaRecoveryNotice(null);
+    try {
+      const result = await attemptQuotaRecovery(async () => {
+        const app = initializeFirebaseApp(cfg);
+        const db = getAppFirestore(app, cfg);
+        trackFirestoreOp('users', 'getDoc');
+        await getDocFromServer(doc(db, 'users', uid));
+      }, { bypassCooldown: true });
+      if (result.recovered) {
+        setQuotaRecoveryNotice('Đã khôi phục kết nối Firebase thành công.');
+        setTimeout(() => setQuotaRecoveryNotice(null), 4000);
+      } else {
+        setQuotaRecoveryNotice('Firebase vẫn đang giới hạn hạn mức, vui lòng thử lại sau ít phút.');
+        setTimeout(() => setQuotaRecoveryNotice(null), 5000);
+      }
+    } finally {
+      setIsRecoveringQuota(false);
+    }
+  }, [isRecoveringQuota]);
 
   // 2. Modals State
   const [isFirebaseModalOpen, setIsFirebaseModalOpen] = useState(false);
@@ -629,12 +695,19 @@ export default function App() {
 
   // Subscribe to real-time task notifications from Firebase Firestore
   useEffect(() => {
-    if (!currentUser) return;
-    const unsub = subscribeToTaskNotifications(firebaseConfig, currentUser.id, (notifs) => {
+    if (!currentUser?.id || isQuotaExceeded || !firebaseConfig.autoConnect) return;
+    const unsub = subscribeToTaskNotifications(firebaseConfigRef.current, currentUser.id, (notifs) => {
       setTaskNotifications(notifs);
     });
     return () => unsub();
-  }, [currentUser, firebaseConfig]);
+  }, [
+    currentUser?.id,
+    isQuotaExceeded,
+    firebaseConfig.autoConnect,
+    firebaseConfig.projectId,
+    firebaseConfig.useRealtimeDb,
+    firebaseConfig.databaseURL,
+  ]);
 
   // Bản ghi điểm năng suất OHPS được lưu và lấy trực tiếp từ bảng daily_ohps_summary trên Supabase
   const [supabaseOHPSRecord, setSupabaseOHPSRecord] = useState<any | null>(null);
@@ -856,12 +929,13 @@ export default function App() {
   const [allRegisteredUsers, setAllRegisteredUsers] = useState<AuthUser[]>([]);
 
   useEffect(() => {
+    if (!currentUser?.id || isQuotaExceeded) return;
     fetchAllUsers().then(users => {
       if (users && users.length > 0) {
         setAllRegisteredUsers(users);
       }
     }).catch(() => {});
-  }, [firebaseConfig]);
+  }, [currentUser?.id, isQuotaExceeded, firebaseConfig.projectId]);
 
   // Save thresholds & zone when changed
   useEffect(() => {
@@ -870,13 +944,13 @@ export default function App() {
 
   // Load the saved settings for the Firebase Auth UID (not global localStorage).
   useEffect(() => {
-    if (!currentUser?.id) return;
+    if (!currentUser?.id || isQuotaExceeded) return;
     const uid = currentUser.id;
     const stop = watchPiSettings(uid, saved => {
       setThresholds(prev => ({ ...prev, ...DEFAULT_PI_THRESHOLDS, ...saved }));
     }, err => console.warn('[PI SETTINGS]', err.message));
     return stop;
-  }, [currentUser?.id]);
+  }, [currentUser?.id, isQuotaExceeded]);
 
   useEffect(() => {
     lastBiometricMeasureAtRef.current = Date.now();
@@ -905,9 +979,21 @@ export default function App() {
     setTimeout(() => setClearNotice(null), 5000);
   };
 
+  const rawUserDevice = (currentUser?.deviceId || currentUser?.device || '').trim();
+  const canUnlockMonitoring = isSimulating || (assignmentVerificationState === 'VERIFIED' && Boolean(rawUserDevice));
+  const assignedDevice = canUnlockMonitoring ? rawUserDevice : '';
+
   // Pi is the authoritative source when office_health_time/{uid} is actively updated;
   // otherwise same-day UID-scoped Web fallback restores and runs only when telemetry is fresh and face is verified.
   useEffect(() => {
+    const uid = currentUser?.id;
+    const deviceForTime = assignedDevice;
+    const todayKey = getVietnamDateKey();
+
+    if (isQuotaExceeded) {
+      return;
+    }
+
     piTimeSourceReadyRef.current = false;
     setHasAuthoritativePiTimeSource(false);
     setLastPiCounterUpdatedMs(null);
@@ -919,12 +1005,10 @@ export default function App() {
     setWebLongSittingAlert(false);
     webLongSittingAlertRef.current = false;
 
-    const uid = currentUser?.id;
-    const deviceForTime = (currentUser?.deviceId || currentUser?.device || '').trim();
-    const todayKey = getVietnamDateKey();
-
     if (!uid || !deviceForTime || isSimulating) {
-      setTimeStats({ ...EMPTY_TIME_STATS });
+      if (assignmentVerificationState === 'UNASSIGNED' || !uid || isSimulating) {
+        setTimeStats({ ...EMPTY_TIME_STATS });
+      }
       return;
     }
 
@@ -1084,7 +1168,7 @@ export default function App() {
       unwatch();
       releaseFallbackTickLock(uid, deviceForTime, tabIdRef.current);
     };
-  }, [currentUser?.id, currentUser?.deviceId, currentUser?.device, isSimulating]);
+  }, [currentUser?.id, assignedDevice, isSimulating, isQuotaExceeded, assignmentVerificationState]);
 
   // Persist history records to localStorage on every state change (strictly scoped per user)
   useEffect(() => {
@@ -1773,23 +1857,19 @@ export default function App() {
     }
   }, []);
 
-  const userDevice = (currentUser?.deviceId || currentUser?.device || '').trim();
   const isAdminUser = currentUser?.role === 'admin';
-  // Ràng buộc nghiêm ngặt: Mỗi tài khoản (kể cả Admin) chỉ kết nối trạm được phân công đích danh cho mình.
-  // Không tự ý fallback sang pi4_node_1 khi bị tước quyền gán trạm.
-  const assignedDevice = userDevice;
 
   const [isFaceSessionVerified, setIsFaceSessionVerified] = useState<boolean>(() => !isSimulating ? false : true);
   const [faceSessionStatus, setFaceSessionStatus] = useState<string | null>(null);
   isFaceSessionVerifiedRef.current = isFaceSessionVerified;
 
-  // Theo dõi trạng thái phiên xác thực khuôn mặt SFace thời gian thực (Fail-closed khi chưa xác thực)
+  // Theo dõi trạng thái phiên xác thực khuôn mặt SFace thời gian thực (Fail-closed khi chưa xác thực hoặc chưa VERIFIED thiết bị)
   useEffect(() => {
-    if (!assignedDevice || isSimulating) {
+    if (!assignedDevice || isSimulating || isQuotaExceeded) {
       const nextVerified = Boolean(isSimulating);
       setIsFaceSessionVerified(nextVerified);
       isFaceSessionVerifiedRef.current = nextVerified;
-      setFaceSessionStatus(isSimulating ? 'SIMULATION' : null);
+      setFaceSessionStatus(isSimulating ? 'SIMULATION' : isQuotaExceeded ? 'QUOTA_PAUSED' : null);
       faceSessionIdRef.current = null;
       setPiSessionId(null);
       wasAbsentRef.current = null;
@@ -1907,27 +1987,35 @@ export default function App() {
             insertTelemetryToSupabase(secLog, active).catch(() => {});
           }
         }
+      }, _err => {
+        // Keep verification locked safely on Cloud/Quota errors without resetting state into flicker loops
+        setIsFaceSessionVerified(false);
+        isFaceSessionVerifiedRef.current = false;
       });
       return () => unsub();
     } catch {
       setIsFaceSessionVerified(false);
       isFaceSessionVerifiedRef.current = false;
     }
-  }, [assignedDevice, isSimulating, currentUser?.id]);
+  }, [assignedDevice, isSimulating, currentUser?.id, isQuotaExceeded]);
 
   // Theo dõi assignment_id của thiết bị trạm (Dành cho đồng bộ cảnh báo màn hình TFT Pi 4)
   const [currentAssignment, setCurrentAssignment] = useState<{ uid: string; assignment_id: string } | null>(null);
 
   useEffect(() => {
-    if (!assignedDevice || isSimulating) {
-      setCurrentAssignment(null);
+    if (!assignedDevice || isSimulating || isQuotaExceeded) {
+      if (!isQuotaExceeded) {
+        setCurrentAssignment(null);
+      }
       return;
     }
     const unsub = watchDeviceAssignment(assignedDevice, data => {
       setCurrentAssignment(data);
+    }, _err => {
+      // Preserve last assignment info safely on Firestore/quota error
     });
     return () => unsub();
-  }, [assignedDevice, isSimulating]);
+  }, [assignedDevice, isSimulating, isQuotaExceeded]);
 
   // Tính toán mã trạng thái TFT rời rạc (0 | 3 | 4) từ bộ đếm để useEffect không chạy lại mỗi giây
   const tftAlertState = useMemo(() => {
@@ -2056,39 +2144,181 @@ export default function App() {
     };
   }, [assignedDevice, currentUser?.id, currentAssignment?.assignment_id]);
 
-  // Đồng bộ thời gian thực hồ sơ currentUser (bao gồm cả trường device được Admin gán hoặc thu hồi)
+  // Đồng bộ thời gian thực hồ sơ currentUser (tuân thủ Ownership & cache/pendingWrite/error guards)
+  // Deps chỉ phụ thuộc UID / config nguyên thủy / quota — TUYỆT ĐỐI KHÔNG phụ thuộc device/deviceId để tránh teardown/re-init vòng lặp.
   useEffect(() => {
-    if (!currentUser?.id) return;
-    try {
-      const config = getSavedFirebaseConfig();
-      const app = initializeFirebaseApp(config);
-      const db = getFirestore(app);
-      const userRef = doc(db, 'users', currentUser.id);
-      const unsub = onSnapshot(userRef, (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          const latestDevice = (data.device !== undefined ? data.device : (data.deviceId || '')).trim();
-          if (latestDevice !== (currentUser.device || '') || latestDevice !== (currentUser.deviceId || '')) {
-            setCurrentUser(prev => {
-              if (!prev) return null;
-              const updated = { ...prev, device: latestDevice, deviceId: latestDevice };
-              try {
-                localStorage.setItem('theodoisk_authenticated_user_v1', JSON.stringify(updated));
-              } catch {}
-              return updated;
-            });
-          }
-        }
-      });
-      return () => unsub();
-    } catch (e) {
-      console.warn('Error listening to currentUser doc:', e);
+    const uid = currentUser?.id;
+    if (!uid) {
+      setAssignmentVerificationState('UNASSIGNED');
+      return;
     }
-  }, [currentUser?.id, currentUser?.device, currentUser?.deviceId]);
+    if (!firebaseConfig.autoConnect || isQuotaExceeded) {
+      if (isQuotaExceeded) {
+        setAssignmentVerificationState(prev => (prev === 'UNASSIGNED' ? 'UNASSIGNED' : 'UNVERIFIED_ERROR'));
+      }
+      return;
+    }
 
-  // Heartbeat duy nhất chu kỳ 30s duy trì trạng thái Trực Tuyến (chia sẻ cooldown 25s với presence sync để không ghi chồng)
+    let cancelled = false;
+    setAssignmentVerificationState(prev => {
+      const hasKnown = Boolean((currentUserRef.current?.deviceId || currentUserRef.current?.device || '').trim());
+      return hasKnown ? (prev === 'VERIFIED' ? 'VERIFIED' : 'CHECKING') : 'CHECKING';
+    });
+
+    try {
+      const cfg = firebaseConfigRef.current;
+      const app = initializeFirebaseApp(cfg);
+      const db = getAppFirestore(app, cfg);
+      const userRef = doc(db, 'users', uid);
+      trackListenerInit('users');
+      let tornDown = false;
+
+      const unsub = onSnapshot(
+        userRef,
+        { includeMetadataChanges: true },
+        async (snap) => {
+          if (cancelled) return;
+          const hasPendingWrites = Boolean(snap.metadata?.hasPendingWrites);
+          const fromCache = Boolean(snap.metadata?.fromCache);
+          const snapExists = snap.exists();
+          const snapData = snapExists ? (snap.data() as Record<string, any>) : null;
+          const prevUser = currentUserRef.current;
+
+          const cachedAuth =
+            authoritativeCheckCacheRef.current && authoritativeCheckCacheRef.current.uid === uid &&
+            Date.now() - authoritativeCheckCacheRef.current.checkedAtMs < 5000
+              ? authoritativeCheckCacheRef.current.record
+              : null;
+
+          let result = reconcileUserProfileSnapshot({
+            prevUser,
+            authUid: uid,
+            snapshotExists: snapExists,
+            snapshotData: snapData,
+            hasPendingWrites,
+            fromCache,
+            authoritativeAssignment: cachedAuth,
+            quotaExceeded: checkIsQuotaExceeded(),
+          });
+
+          if (result.shouldVerifyAuthoritativeDevice) {
+            const targetDevice = result.shouldVerifyAuthoritativeDevice;
+            if (checkIsQuotaExceeded()) {
+              result = reconcileUserProfileSnapshot({
+                prevUser,
+                authUid: uid,
+                snapshotExists: snapExists,
+                snapshotData: snapData,
+                hasPendingWrites,
+                fromCache,
+                quotaExceeded: true,
+              });
+            } else {
+              try {
+                trackFirestoreOp('assignment', 'getDoc');
+                const assignSnap = await getDoc(doc(db, 'devices', targetDevice, 'assignment', 'current'));
+                if (cancelled) return;
+                const assignData = assignSnap.exists() ? assignSnap.data() : null;
+                const authRecord: AuthoritativeAssignmentRecord = {
+                  deviceId: targetDevice,
+                  uid: assignData?.uid ? String(assignData.uid) : null,
+                  assignmentId: assignData?.assignment_id ? String(assignData.assignment_id) : null,
+                  exists: assignSnap.exists(),
+                  fromCache: Boolean(assignSnap.metadata?.fromCache),
+                };
+                authoritativeCheckCacheRef.current = {
+                  uid,
+                  deviceId: targetDevice,
+                  record: authRecord,
+                  checkedAtMs: Date.now(),
+                };
+                result = reconcileUserProfileSnapshot({
+                  prevUser,
+                  authUid: uid,
+                  snapshotExists: snapExists,
+                  snapshotData: snapData,
+                  hasPendingWrites,
+                  fromCache,
+                  authoritativeAssignment: authRecord,
+                  quotaExceeded: checkIsQuotaExceeded(),
+                });
+              } catch (err) {
+                markQuotaExceeded(err, 'assignment');
+                result = reconcileUserProfileSnapshot({
+                  prevUser,
+                  authUid: uid,
+                  snapshotExists: snapExists,
+                  snapshotData: snapData,
+                  hasPendingWrites,
+                  fromCache,
+                  quotaExceeded: checkIsQuotaExceeded(),
+                  readError: err,
+                });
+              }
+            }
+          }
+
+          if (cancelled) return;
+
+          recordAssignmentTransition({
+            beforeDevice: result.beforeDevice,
+            beforeDeviceId: result.beforeDeviceId,
+            afterDevice: result.afterDevice,
+            afterDeviceId: result.afterDeviceId,
+            source: result.source,
+            hasPendingWrites,
+            fromCache,
+            verificationState: result.verificationState,
+            reason: result.transitionReason,
+          });
+
+          setAssignmentVerificationState(result.verificationState);
+
+          if (result.changedUserState && result.nextUser) {
+            saveCurrentUserLocal(result.nextUser);
+            trackSetCurrentUser();
+            setCurrentUser(result.nextUser);
+          }
+        },
+        (err) => {
+          if (cancelled) return;
+          markQuotaExceeded(err, 'users');
+          const prevUser = currentUserRef.current;
+          const prevDev = (prevUser?.device || '').trim();
+          const prevDevId = (prevUser?.deviceId || '').trim();
+          recordAssignmentTransition({
+            beforeDevice: prevDev,
+            beforeDeviceId: prevDevId,
+            afterDevice: prevDev,
+            afterDeviceId: prevDevId,
+            source: 'QUOTA_GUARD',
+            hasPendingWrites: false,
+            fromCache: false,
+            verificationState: 'UNVERIFIED_ERROR',
+            reason: 'USER_LISTENER_ERROR_PRESERVE_ASSIGNMENT',
+          });
+          setAssignmentVerificationState('UNVERIFIED_ERROR');
+        }
+      );
+
+      return () => {
+        cancelled = true;
+        if (!tornDown) {
+          tornDown = true;
+          trackListenerTeardown('users');
+        }
+        unsub();
+      };
+    } catch (e) {
+      markQuotaExceeded(e, 'users');
+      setAssignmentVerificationState('UNVERIFIED_ERROR');
+    }
+  }, [currentUser?.id, firebaseConfig.autoConnect, firebaseConfig.projectId, isQuotaExceeded]);
+
+  // Heartbeat duy nhất chu kỳ 30s duy trì trạng thái Trực Tuyến (Presence leader-locked & KHÔNG BAO GIỜ ghi device/deviceId/role)
   useEffect(() => {
-    if (!currentUser?.id || !firebaseConfig.autoConnect) return;
+    const uid = currentUser?.id;
+    if (!uid || !firebaseConfig.autoConnect || isQuotaExceeded) return;
 
     const HEARTBEAT_INTERVAL_MS = 30000;
     const PRESENCE_COOLDOWN_MS = 25000;
@@ -2101,17 +2331,19 @@ export default function App() {
         return;
       }
       lastUserPresenceWriteAtRef.current = now;
-      updateUserRealtimePresence(firebaseConfig, activeUser.id, {
+      updateUserRealtimePresence(firebaseConfigRef.current, activeUser.id, {
         isOnline: online,
         lastActive: new Date().toISOString(),
         currentPresence: online ? 'Present' : 'Away',
+      }, {
+        tabId: tabIdRef.current,
+        force,
+        minIntervalMs: PRESENCE_COOLDOWN_MS,
       }).catch(() => {});
     };
 
-    // Gửi tín hiệu khi mới mở session (nếu handleLoginSuccess chưa vừa ghi)
     pushPresence(true);
 
-    // Dùng Web Worker chạy nền; chỉ fallback sang setInterval nếu môi trường chặn Worker (không chạy song song 2 timer)
     let bgWorker: Worker | null = null;
     let workerUrl: string | null = null;
     let fallbackTimer: ReturnType<typeof setInterval> | null = null;
@@ -2143,6 +2375,7 @@ export default function App() {
 
     const onUnload = () => {
       pushPresence(false, true);
+      releasePresenceLeaderLock(uid, tabIdRef.current);
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -2158,8 +2391,16 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('beforeunload', onUnload);
       window.removeEventListener('pagehide', onUnload);
+      releasePresenceLeaderLock(uid, tabIdRef.current);
     };
-  }, [currentUser?.id, firebaseConfig]);
+  }, [
+    currentUser?.id,
+    firebaseConfig.autoConnect,
+    firebaseConfig.projectId,
+    firebaseConfig.useRealtimeDb,
+    firebaseConfig.databaseURL,
+    isQuotaExceeded,
+  ]);
 
   // Luồng Realtime Dashboard:
   // 1. Kiểm tra currentUser.device:
@@ -2191,20 +2432,34 @@ export default function App() {
       }
     }
 
-    if (!assignedDevice) {
-      setDeviceConnectionStatus('OFFLINE');
+    if (isQuotaExceeded && !isSimulating) {
+      setDeviceConnectionStatus('UNREACHABLE');
+      setIsConnected(false);
+      return;
+    }
+
+    if (!assignedDevice && !isSimulating) {
+      const isPendingVerify =
+        Boolean(rawUserDevice) &&
+        (assignmentVerificationState === 'CHECKING' || assignmentVerificationState === 'UNVERIFIED_CACHE');
+      const isReadErr = Boolean(rawUserDevice) && assignmentVerificationState === 'UNVERIFIED_ERROR';
+      setDeviceConnectionStatus(isPendingVerify ? 'CHECKING' : isReadErr ? 'UNREACHABLE' : 'OFFLINE');
       setTelemetry({
         bpm: 0,
         spo2: 0,
         postureStatus: -1,
-        postureLabel: 'Tài khoản chưa được gán thiết bị',
+        postureLabel: isPendingVerify
+          ? 'Đang xác minh thiết bị từ máy chủ...'
+          : isReadErr
+          ? 'Lỗi đọc máy chủ — Tạm khóa giám sát'
+          : 'Tài khoản chưa được gán thiết bị',
         trackingActive: false,
         inZone: false,
         timestamp: '',
         piHeartbeatAt: null,
         piTimestampValid: false,
         isStale: true,
-        source: 'Chưa gán thiết bị',
+        source: isPendingVerify ? 'Đang xác minh...' : isReadErr ? 'Lỗi đồng bộ Cloud' : 'Chưa gán thiết bị',
         confidence: 0,
       });
       setHasReceivedData(false);
@@ -2237,6 +2492,7 @@ export default function App() {
           handleIncomingTelemetry(data);
         },
         err => {
+          markQuotaExceeded(err, 'devices');
           console.warn('Firebase sync warning (fallback to active state):', err);
           setIsConnected(false);
           setDeviceConnectionStatus('UNREACHABLE');
@@ -2317,7 +2573,10 @@ export default function App() {
     };
   }, [
     assignedDevice,
+    rawUserDevice,
+    assignmentVerificationState,
     isSimulating,
+    isQuotaExceeded,
     firebaseConfig.autoConnect,
     firebaseConfig.projectId,
     firebaseConfig.collectionName,
@@ -2737,9 +2996,10 @@ export default function App() {
     return () => clearInterval(simInterval);
   }, [isSimulating, simPostureMode, handleIncomingTelemetry]);
 
-  // Synchronize presence and live metrics to Firestore user account (single source, event-driven & throttled)
+  // Synchronize presence and live metrics to Firestore user account (single source, event-driven, NEVER writes device/deviceId)
   useEffect(() => {
-    if (!currentUser?.id || !firebaseConfig.autoConnect || checkIsQuotaExceeded()) return;
+    const uid = currentUser?.id;
+    if (!uid || !firebaseConfig.autoConnect || isQuotaExceeded || checkIsQuotaExceeded()) return;
 
     const isTelemetryStale = Boolean(telemetry.isStale) || (!isSimulating && !isPiOnline);
     const presenceLabelLower = String(telemetry.postureLabel || '').toLowerCase();
@@ -2822,8 +3082,7 @@ export default function App() {
     const hasAlert = hasLiveSignal && !isAbsent && (isBad || hasVitalAlert || hasLongSitting);
 
     const stateSignature = [
-      currentUser.id,
-      currentUser.device || '',
+      uid,
       presence,
       posture,
       telemetry.postureStatus,
@@ -2860,7 +3119,7 @@ export default function App() {
       alertReasons.push(isStanding ? 'Đang trong chu kỳ nghỉ' : 'Ngồi quá lâu');
     }
 
-    updateUserRealtimePresence(firebaseConfig, currentUser.id, {
+    updateUserRealtimePresence(firebaseConfigRef.current, uid, {
       isOnline: true,
       lastActive: new Date().toISOString(),
       currentPresence: presence,
@@ -2889,13 +3148,18 @@ export default function App() {
       spo2: effectiveSpo2,
       hasAlert,
       alertReason: alertReasons.join(' • '),
-      device: currentUser.device || '',
       timestamp: new Date().toISOString()
+    }, {
+      tabId: tabIdRef.current,
+      minIntervalMs: 25000,
     }).catch(() => {});
   }, [
     currentUser?.id,
-    currentUser?.device,
-    firebaseConfig,
+    firebaseConfig.autoConnect,
+    firebaseConfig.projectId,
+    firebaseConfig.useRealtimeDb,
+    firebaseConfig.databaseURL,
+    isQuotaExceeded,
     telemetry.postureStatus,
     telemetry.postureLabel,
     telemetry.postureWarning,
@@ -3335,6 +3599,7 @@ export default function App() {
         pendingTasksCount={pendingTasksCount}
         totalLogsCount={history.length}
         isConnected={isConnected}
+        isQuotaExceeded={isQuotaExceeded}
         isPiOnline={isPiOnline}
         isTelemetryFresh={isTelemetryFresh}
         isFaceSessionVerified={isFaceSessionVerified}
@@ -3371,6 +3636,7 @@ export default function App() {
           onOpenMobileMenu={() => setMobileSidebarOpen(true)}
           currentUser={currentUser}
           isConnected={isConnected}
+          isQuotaExceeded={isQuotaExceeded}
           isPiOnline={isPiOnline}
           isTelemetryFresh={isTelemetryFresh}
           isFaceSessionVerified={isFaceSessionVerified}
@@ -3394,16 +3660,29 @@ export default function App() {
 
         {/* Main Content Dashboard */}
         <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 sm:pb-8 space-y-4 sm:space-y-6">
-          {/* Firestore Quota Exceeded Notification */}
+          {/* Firestore Quota Exceeded Notification (Stable, pauses sync cleanly, does not infer UNASSIGNED/OFFLINE) */}
           {isQuotaExceeded && (
-            <div className="flex items-center justify-between px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs shadow-xs">
-              <div className="flex items-center gap-2">
-                <span className="text-base">⚡</span>
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-4 py-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 text-xs shadow-xs">
+              <div className="flex items-start gap-2.5">
+                <span className="text-base shrink-0">⚡</span>
                 <div>
-                  <span className="font-bold">Đã đạt hạn mức miễn phí Firestore hôm nay (50.000 lượt).</span>
-                  <span className="text-amber-800 ml-1">Hệ thống đã tự động kích hoạt bộ đệm an toàn (Local Storage / RTDB). Mọi chức năng đo tư thế, đếm thời gian và cảnh báo vẫn hoạt động bình thường!</span>
+                  <span className="font-extrabold text-sm block">Firebase đã vượt hạn mức — Tạm dừng đồng bộ</span>
+                  <span className="text-amber-900 block mt-0.5 leading-relaxed">
+                    Hệ thống đã tạm dừng các listener và tác vụ ghi Firestore để bảo vệ quota, đồng thời giữ nguyên thông tin thiết bị gần nhất ở trạng thái khóa tạm thời.
+                  </span>
+                  {quotaRecoveryNotice && (
+                    <span className="text-amber-800 font-semibold block mt-1">{quotaRecoveryNotice}</span>
+                  )}
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={handleManualQuotaRecovery}
+                disabled={isRecoveringQuota}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                {isRecoveringQuota ? 'Đang kiểm tra...' : 'Thử đồng bộ lại'}
+              </button>
             </div>
           )}
 
@@ -3475,9 +3754,10 @@ export default function App() {
           {mainNavTab === 'overview' && (
             <div className="space-y-4 sm:space-y-6">
               {/* Banner driven by canonical deriveSystemUiStatus state machine */}
-              {hasReceivedData && !isSimulating && (() => {
+              {hasReceivedData && !isSimulating && !isQuotaExceeded && (() => {
                 const bannerState = deriveSystemUiStatus({
                   isSimulating: false,
+                  isQuotaExceeded,
                   connectionStatus: deviceConnectionStatus,
                   isFirebaseConnected: isConnected,
                   isPiOnline,
@@ -3584,34 +3864,54 @@ export default function App() {
                 );
               })()}
 
-              {/* Thông báo tài khoản chưa được gán thiết bị */}
-              {!assignedDevice && !isSimulating ? (
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-3.5 sm:px-4 py-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs shadow-xs animate-fadeIn">
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 border border-amber-300">
-                      <AlertTriangle className="w-5 h-5 text-amber-600" />
+              {/* Thông báo trạng thái gán thiết bị (chỉ báo chưa gán khi server xác nhận UNASSIGNED) */}
+              {!assignedDevice && !isSimulating && !isQuotaExceeded ? (
+                assignmentVerificationState === 'UNASSIGNED' && !rawUserDevice ? (
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-3.5 sm:px-4 py-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs shadow-xs animate-fadeIn">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 border border-amber-300">
+                        <AlertTriangle className="w-5 h-5 text-amber-600" />
+                      </div>
+                      <div>
+                        <span className="font-bold text-amber-950 block text-xs sm:text-sm">
+                          Tài khoản chưa được gán thiết bị
+                        </span>
+                        <span className="text-amber-800 text-[11px] block mt-0.5">
+                          Tài khoản của bạn ({currentUser?.fullName || currentUser?.email}) hiện chưa được gán trạm đo Raspberry Pi 4 nào. Các chỉ số hiển thị ở trạng thái chờ (--).
+                        </span>
+                      </div>
                     </div>
-                    <div>
-                      <span className="font-bold text-amber-950 block text-xs sm:text-sm">
-                        Tài khoản chưa được gán thiết bị
-                      </span>
-                      <span className="text-amber-800 text-[11px] block mt-0.5">
-                        Tài khoản của bạn ({currentUser?.fullName || currentUser?.email}) hiện chưa được gán trạm đo Raspberry Pi 4 nào. Các chỉ số hiển thị ở trạng thái chờ (--).
-                      </span>
+                    {isManager && (
+                      <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+                        <button
+                          onClick={() => setIsUserManagementOpen(true)}
+                          className="w-full sm:w-auto justify-center px-3.5 py-2 rounded-xl font-bold bg-amber-600 hover:bg-amber-700 text-white transition shadow-xs text-xs cursor-pointer active:scale-95 whitespace-nowrap"
+                        >
+                          Gán Thiết Bị Ngay
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-3.5 sm:px-4 py-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-xs shadow-xs">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-800 flex items-center justify-center shrink-0 border border-sky-200">
+                        <Radio className="w-4 h-4 text-sky-600 animate-pulse" />
+                      </div>
+                      <div>
+                        <span className="font-bold text-sky-950 block text-xs sm:text-sm">
+                          {assignmentVerificationState === 'UNVERIFIED_ERROR'
+                            ? `Lỗi kết nối Cloud — Tạm khóa giám sát trạm ${rawUserDevice}`
+                            : `Đang xác minh quyền trạm ${rawUserDevice || '...'} từ máy chủ Firebase...`}
+                        </span>
+                        <span className="text-sky-800 text-[11px] block mt-0.5">
+                          Hệ thống chỉ mở khóa telemetry và xác thực khuôn mặt sau khi máy chủ xác nhận phân công hợp lệ (không dùng cache cũ).
+                        </span>
+                      </div>
                     </div>
                   </div>
-                  {isManager && (
-                    <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
-                      <button
-                        onClick={() => setIsUserManagementOpen(true)}
-                        className="w-full sm:w-auto justify-center px-3.5 py-2 rounded-xl font-bold bg-amber-600 hover:bg-amber-700 text-white transition shadow-xs text-xs cursor-pointer active:scale-95 whitespace-nowrap"
-                      >
-                        Gán Thiết Bị Ngay
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ) : !hasReceivedData && !isSimulating ? (
+                )
+              ) : !hasReceivedData && !isSimulating && !isQuotaExceeded ? (
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-3.5 sm:px-4 py-3 rounded-2xl glass-panel border border-white/60 ring-1 ring-sky-200/70 text-slate-800 text-xs shadow-sm">
                   <div className="flex items-center gap-3">
                     <div className="w-8 h-8 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center shrink-0 border border-sky-200">
@@ -3986,6 +4286,7 @@ export default function App() {
 
                 const counterStatus = deriveSystemUiStatus({
                   isSimulating,
+                  isQuotaExceeded,
                   connectionStatus: deviceConnectionStatus,
                   isFirebaseConnected: isConnected,
                   isPiOnline,
@@ -3997,7 +4298,9 @@ export default function App() {
 
                 const debugPanelData: TelemetryDebugData = {
                   uid: currentUser?.id || null,
-                  assignedDevice: assignedDevice || null,
+                  assignedDevice: assignedDevice || rawUserDevice || null,
+                  assignmentVerificationState,
+                  isQuotaExceeded,
                   isFirebaseConnected: isConnected,
                   deviceConnectionStatus,
                   systemUiStatus: counterStatus.uiStatus,
@@ -4442,8 +4745,9 @@ export default function App() {
         onClose={() => setIsProfileModalOpen(false)}
         currentUser={currentUser}
         onUpdateUser={(updated) => {
+          saveCurrentUserLocal(updated);
+          trackSetCurrentUser();
           setCurrentUser(updated);
-          saveCurrentUser(updated);
           try {
             const adaptive = calculateAdaptiveThresholds(updated);
             saveThresholdsForPi(adaptive.thresholds).catch(() => {

@@ -20,6 +20,16 @@ import {
 } from '../types';
 
 import { normalizeTelemetry } from './deviceTelemetry';
+import { stripForbiddenOwnershipFields } from '../domain/deviceAssignmentSync';
+import {
+  trackFirestoreOp,
+  trackListenerInit,
+  trackListenerTeardown,
+  trackPresenceWrite,
+  trackFirestoreError,
+  trackQuotaHit,
+  type FirestoreModuleName,
+} from './firestoreDiagnostics';
 
 export * from './deviceTelemetry';
 export * from './historyService';
@@ -41,10 +51,22 @@ export function getAppFirestore(app: any, _config?: FirebaseConnectionConfig) {
 }
 
 let isQuotaExceeded = false;
+let quotaExceededAtMs = 0;
+let quotaRecoveryCooldownMs = 30_000;
+let quotaRecoveryInFlight = false;
 const quotaListeners: Array<(exceeded: boolean) => void> = [];
 
 export function checkIsQuotaExceeded(): boolean {
   return isQuotaExceeded;
+}
+
+export function getQuotaStatusInfo() {
+  return {
+    isQuotaExceeded,
+    quotaExceededAtMs,
+    quotaRecoveryCooldownMs,
+    nextRecoveryAllowedAtMs: quotaExceededAtMs ? quotaExceededAtMs + quotaRecoveryCooldownMs : 0,
+  };
 }
 
 export function onQuotaExceededChange(callback: (exceeded: boolean) => void): () => void {
@@ -56,14 +78,33 @@ export function onQuotaExceededChange(callback: (exceeded: boolean) => void): ()
   };
 }
 
-export function markQuotaExceeded(err?: any): boolean {
-  const isQuota = 
-    err?.code === 'resource-exhausted' || 
-    err?.message?.includes('Quota exceeded') || 
-    err?.message?.includes('resource-exhausted') ||
-    String(err).includes('resource-exhausted');
+export function resetQuotaExceeded(): void {
+  const wasExceeded = isQuotaExceeded;
+  isQuotaExceeded = false;
+  quotaExceededAtMs = 0;
+  quotaRecoveryCooldownMs = 30_000;
+  if (wasExceeded) {
+    quotaListeners.forEach(cb => {
+      try { cb(false); } catch {}
+    });
+  }
+}
+
+export function markQuotaExceeded(err?: any, module: FirestoreModuleName = 'devices'): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '').toLowerCase();
+  const isQuota =
+    code === 'resource-exhausted' ||
+    msg.includes('quota exceeded') ||
+    msg.includes('resource-exhausted');
+
+  if (err) {
+    trackFirestoreError(module, err);
+  }
 
   if (isQuota) {
+    trackQuotaHit();
+    quotaExceededAtMs = Date.now();
     if (!isQuotaExceeded) {
       isQuotaExceeded = true;
       quotaListeners.forEach(cb => {
@@ -73,6 +114,41 @@ export function markQuotaExceeded(err?: any): boolean {
     return true;
   }
   return false;
+}
+
+export async function attemptQuotaRecovery(
+  probeFn: () => Promise<void>,
+  options?: { bypassCooldown?: boolean }
+): Promise<{ recovered: boolean; reason: string }> {
+  if (!isQuotaExceeded) {
+    return { recovered: true, reason: 'NOT_EXCEEDED' };
+  }
+  if (quotaRecoveryInFlight) {
+    return { recovered: false, reason: 'PROBE_IN_FLIGHT' };
+  }
+  const now = Date.now();
+  if (!options?.bypassCooldown && quotaExceededAtMs > 0 && now - quotaExceededAtMs < quotaRecoveryCooldownMs) {
+    const remainSec = Math.ceil((quotaRecoveryCooldownMs - (now - quotaExceededAtMs)) / 1000);
+    return { recovered: false, reason: `COOLDOWN_${remainSec}S` };
+  }
+
+  quotaRecoveryInFlight = true;
+  try {
+    await probeFn();
+    resetQuotaExceeded();
+    return { recovered: true, reason: 'PROBE_SUCCEEDED' };
+  } catch (err) {
+    const hitQuota = markQuotaExceeded(err, 'users');
+    if (hitQuota) {
+      quotaRecoveryCooldownMs = Math.min(300_000, quotaRecoveryCooldownMs * 2);
+      return { recovered: false, reason: 'STILL_QUOTA_EXCEEDED' };
+    }
+    // Non-quota network/permission error should not leave quota stuck forever if another error occurred,
+    // wait for explicit retry.
+    return { recovered: false, reason: 'PROBE_ERROR' };
+  } finally {
+    quotaRecoveryInFlight = false;
+  }
 }
 
 export function getHistoryCollectionName(config: FirebaseConnectionConfig): string {
@@ -175,6 +251,9 @@ export async function clearFirebaseTelemetry(config: FirebaseConnectionConfig): 
     note: 'Đặt lại về trạng thái chờ kết nối thực tế'
   };
 
+  if (checkIsQuotaExceeded() && !config.useRealtimeDb) {
+    throw new Error('Firebase đã vượt hạn mức — Tạm dừng đồng bộ');
+  }
   const timeoutPromise = new Promise((_, reject) =>
     setTimeout(() => reject(new Error('Hết thời gian chờ (Timeout 7s)')), 7000)
   );
@@ -187,7 +266,13 @@ export async function clearFirebaseTelemetry(config: FirebaseConnectionConfig): 
     } else {
       const db = getAppFirestore(app, config);
       const docRef = doc(db, targetCol, targetDoc);
-      await setDoc(docRef, emptyPayload);
+      trackFirestoreOp('devices', 'setDoc');
+      try {
+        await setDoc(docRef, emptyPayload);
+      } catch (err) {
+        markQuotaExceeded(err, 'devices');
+        throw err;
+      }
     }
   })();
 
@@ -195,6 +280,7 @@ export async function clearFirebaseTelemetry(config: FirebaseConnectionConfig): 
 }
 
 export async function pushMockTelemetryToFirebase(config: FirebaseConnectionConfig, data: Partial<HealthTelemetry>) {
+  if (checkIsQuotaExceeded() && !config.useRealtimeDb) return;
   const app = initializeFirebaseApp(config);
   const targetCol = config.collectionName || 'devices';
   const targetDoc = config.documentId || 'pi4_node_1';
@@ -220,7 +306,13 @@ export async function pushMockTelemetryToFirebase(config: FirebaseConnectionConf
   } else {
     const db = getAppFirestore(app, config);
     const docRef = doc(db, targetCol, targetDoc);
-    await setDoc(docRef, payload, { merge: true });
+    trackFirestoreOp('devices', 'setDoc');
+    try {
+      await setDoc(docRef, payload, { merge: true });
+    } catch (err) {
+      markQuotaExceeded(err, 'devices');
+      throw err;
+    }
   }
 }
 
@@ -228,8 +320,6 @@ export async function sendTaskNotificationToFirebase(
   config: FirebaseConnectionConfig,
   notif: Omit<UserTaskNotification, 'id' | 'createdAt' | 'status'>
 ): Promise<UserTaskNotification> {
-  const app = initializeFirebaseApp(config);
-  const db = getAppFirestore(app, config);
   const now = new Date();
   const id = `task_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
@@ -240,10 +330,16 @@ export async function sendTaskNotificationToFirebase(
     createdAt: now.toISOString(),
   };
 
-  try {
-    await setDoc(doc(db, 'notifications', id), fullNotif);
-  } catch (err) {
-    console.warn('Lỗi lưu thông báo vào Firestore:', err);
+  if (!checkIsQuotaExceeded()) {
+    try {
+      const app = initializeFirebaseApp(config);
+      const db = getAppFirestore(app, config);
+      trackFirestoreOp('notifications', 'setDoc');
+      await setDoc(doc(db, 'notifications', id), fullNotif);
+    } catch (err) {
+      markQuotaExceeded(err, 'notifications');
+      console.warn('Lỗi lưu thông báo vào Firestore:', err);
+    }
   }
 
   try {
@@ -261,12 +357,15 @@ export function subscribeToTaskNotifications(
   onUpdate: (notifications: UserTaskNotification[]) => void,
   onError?: (err: Error) => void
 ): () => void {
+  if (checkIsQuotaExceeded()) return () => {};
   try {
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const collRef = collection(db, 'notifications');
     const q = query(collRef, orderBy('createdAt', 'desc'), limit(60));
+    trackListenerInit('notifications');
 
+    let tornDown = false;
     const unsub = onSnapshot(
       q,
       snap => {
@@ -304,12 +403,20 @@ export function subscribeToTaskNotifications(
         onUpdate(notifs);
       },
       err => {
+        markQuotaExceeded(err, 'notifications');
         onError?.(err);
       }
     );
 
-    return unsub;
+    return () => {
+      if (!tornDown) {
+        tornDown = true;
+        trackListenerTeardown('notifications');
+      }
+      unsub();
+    };
   } catch (err) {
+    markQuotaExceeded(err, 'notifications');
     onError?.(err as Error);
     return () => {};
   }
@@ -320,18 +427,22 @@ export async function updateTaskStatusInFirebase(
   taskId: string,
   newStatus: TaskStatus
 ): Promise<void> {
-  try {
-    const app = initializeFirebaseApp(config);
-    const db = getAppFirestore(app, config);
-    const updateData: any = { status: newStatus };
-    if (newStatus === 'acknowledged') {
-      updateData.acknowledgedAt = new Date().toISOString();
-    } else if (newStatus === 'completed') {
-      updateData.completedAt = new Date().toISOString();
+  if (!checkIsQuotaExceeded()) {
+    try {
+      const app = initializeFirebaseApp(config);
+      const db = getAppFirestore(app, config);
+      const updateData: any = { status: newStatus };
+      if (newStatus === 'acknowledged') {
+        updateData.acknowledgedAt = new Date().toISOString();
+      } else if (newStatus === 'completed') {
+        updateData.completedAt = new Date().toISOString();
+      }
+      trackFirestoreOp('notifications', 'setDoc');
+      await setDoc(doc(db, 'notifications', taskId), updateData, { merge: true });
+    } catch (err) {
+      markQuotaExceeded(err, 'notifications');
+      console.warn('Lỗi cập nhật trạng thái thông báo/task:', err);
     }
-    await setDoc(doc(db, 'notifications', taskId), updateData, { merge: true });
-  } catch (err) {
-    console.warn('Lỗi cập nhật trạng thái thông báo/task:', err);
   }
 
   try {
@@ -358,12 +469,16 @@ export async function deleteTaskFromFirebase(
   config: FirebaseConnectionConfig,
   taskId: string
 ): Promise<void> {
-  try {
-    const app = initializeFirebaseApp(config);
-    const db = getAppFirestore(app, config);
-    await deleteDoc(doc(db, 'notifications', taskId));
-  } catch (err) {
-    console.warn('Lỗi xóa task từ Firebase:', err);
+  if (!checkIsQuotaExceeded()) {
+    try {
+      const app = initializeFirebaseApp(config);
+      const db = getAppFirestore(app, config);
+      trackFirestoreOp('notifications', 'deleteDoc');
+      await deleteDoc(doc(db, 'notifications', taskId));
+    } catch (err) {
+      markQuotaExceeded(err, 'notifications');
+      console.warn('Lỗi xóa task từ Firebase:', err);
+    }
   }
 
   try {
@@ -385,7 +500,12 @@ export function subscribeToUsers(
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const usersColl = collection(db, 'users');
-    const unsub = onSnapshot(usersColl, (snap) => {
+    trackListenerInit('auth');
+    let tornDown = false;
+    const unsub = onSnapshot(usersColl, { includeMetadataChanges: true }, (snap) => {
+      if (snap.metadata?.hasPendingWrites) {
+        return;
+      }
       if (!snap.empty) {
         const now = Date.now();
         const telemetryMap: Record<string, HealthTelemetry> = {};
@@ -463,7 +583,8 @@ export function subscribeToUsers(
               status: data.status || 'active',
               lastLogin: data.lastLogin || data.updatedAt || '',
               createdAt: data.createdAt || data.updatedAt || '',
-              device: data.device || '',
+              device: String(data.deviceId || data.device || '').trim(),
+              deviceId: String(data.deviceId || data.device || '').trim(),
               isOnline: isLiveHeartbeatActive,
               lastActive: data.lastActive || '',
               currentPresence: isLiveHeartbeatActive ? 'Present' : 'Away',
@@ -482,40 +603,142 @@ export function subscribeToUsers(
         }
       }
     }, err => {
-      markQuotaExceeded(err);
+      markQuotaExceeded(err, 'auth');
     });
-    return unsub;
+    return () => {
+      if (!tornDown) {
+        tornDown = true;
+        trackListenerTeardown('auth');
+      }
+      unsub();
+    };
   } catch (err) {
-    markQuotaExceeded(err);
+    markQuotaExceeded(err, 'auth');
     return () => {};
   }
+}
+
+export function buildPresenceLeaderKey(uid: string): string {
+  return `theodoisk_presence_leader_${uid}`;
+}
+
+export function tryAcquirePresenceLeaderLock(
+  uid: string,
+  tabId: string,
+  nowMs = Date.now(),
+  ttlMs = 35_000
+): boolean {
+  if (!uid || !tabId || typeof localStorage === 'undefined') return true;
+  try {
+    const key = buildPresenceLeaderKey(uid);
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { tabId?: string; expiresAtMs?: number };
+      if (parsed.tabId && parsed.tabId !== tabId && Number(parsed.expiresAtMs || 0) > nowMs) {
+        return false;
+      }
+    }
+    localStorage.setItem(key, JSON.stringify({ tabId, expiresAtMs: nowMs + ttlMs }));
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function releasePresenceLeaderLock(uid: string, tabId: string): void {
+  if (!uid || !tabId || typeof localStorage === 'undefined') return;
+  try {
+    const key = buildPresenceLeaderKey(uid);
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { tabId?: string };
+    if (parsed.tabId === tabId) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const lastPresenceWrittenByUser = new Map<string, { fingerprint: string; writtenAtMs: number }>();
+
+export function resetPresenceWriteCache(userId?: string): void {
+  if (userId) {
+    lastPresenceWrittenByUser.delete(userId);
+  } else {
+    lastPresenceWrittenByUser.clear();
+  }
+}
+
+export interface PresenceWriteOptions {
+  tabId?: string;
+  force?: boolean;
+  minIntervalMs?: number;
 }
 
 export async function updateUserRealtimePresence(
   config: FirebaseConnectionConfig,
   userId: string,
-  presenceData: Partial<AuthUser> & Record<string, any>
-): Promise<void> {
-  if (checkIsQuotaExceeded()) return;
+  presenceData: Partial<AuthUser> & Record<string, any>,
+  options?: PresenceWriteOptions
+): Promise<boolean> {
+  if (!userId || checkIsQuotaExceeded()) {
+    trackPresenceWrite(true);
+    return false;
+  }
+
+  const nowMs = Date.now();
+  if (options?.tabId && !options.force) {
+    const isLeader = tryAcquirePresenceLeaderLock(userId, options.tabId, nowMs);
+    if (!isLeader) {
+      trackPresenceWrite(true);
+      return false;
+    }
+  }
+
+  // Rule A: Presence MUST NEVER write ownership/authorization fields (device, deviceId, assignment_id, role, isAdmin)
+  const cleanPresence = stripForbiddenOwnershipFields(presenceData);
+  const stableForFingerprint = { ...cleanPresence };
+  delete stableForFingerprint.lastActive;
+  delete stableForFingerprint.updatedAt;
+  delete stableForFingerprint.timestamp;
+
+  const fingerprint = JSON.stringify(
+    Object.keys(stableForFingerprint)
+      .sort()
+      .reduce((acc, k) => {
+        acc[k] = stableForFingerprint[k];
+        return acc;
+      }, {} as Record<string, any>)
+  );
+
+  const prev = lastPresenceWrittenByUser.get(userId);
+  const minInterval = options?.minIntervalMs ?? 25_000;
+  if (!options?.force && prev && prev.fingerprint === fingerprint && nowMs - prev.writtenAtMs < minInterval) {
+    trackPresenceWrite(true);
+    return false;
+  }
+
   try {
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const userRef = doc(db, 'users', userId);
-    
-    const cleanPresence: Record<string, any> = {};
-    for (const [key, val] of Object.entries(presenceData)) {
-      if (val !== undefined) {
-        cleanPresence[key] = val;
-      }
-    }
+    const nowIso = new Date(nowMs).toISOString();
+
+    trackFirestoreOp('users', 'setDoc');
+    trackPresenceWrite(false);
 
     await setDoc(userRef, {
       ...cleanPresence,
-      lastActive: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      lastActive: nowIso,
+      updatedAt: nowIso
     }, { merge: true });
+
+    lastPresenceWrittenByUser.set(userId, { fingerprint, writtenAtMs: nowMs });
+    return true;
   } catch (err) {
-    markQuotaExceeded(err);
+    markQuotaExceeded(err, 'users');
+    return false;
   }
 }
 
@@ -523,10 +746,12 @@ export async function clearUserTelemetryFromFirebase(
   config: FirebaseConnectionConfig,
   userId: string
 ): Promise<void> {
+  if (!userId || checkIsQuotaExceeded()) return;
   try {
     const app = initializeFirebaseApp(config);
     const db = getAppFirestore(app, config);
     const userRef = doc(db, 'users', userId);
+    trackFirestoreOp('users', 'setDoc');
     await setDoc(userRef, {
       bpm: 0,
       spo2: 0,
@@ -541,6 +766,7 @@ export async function clearUserTelemetryFromFirebase(
       cleared_at: new Date().toISOString()
     }, { merge: true });
   } catch (err) {
+    markQuotaExceeded(err, 'users');
     console.warn('Lỗi clearUserTelemetryFromFirebase:', err);
   }
 }

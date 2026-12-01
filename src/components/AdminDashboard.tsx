@@ -39,6 +39,8 @@ import {
   subscribeToUserTelemetry,
   subscribeToUsers,
   clearAllTelemetryDataFromFirebase,
+  checkIsQuotaExceeded,
+  onQuotaExceededChange,
   HEARTBEAT_WINDOW_MS
 } from '../services/firebase';
 import { fetchFaceTemplate } from '../services/faceService';
@@ -988,7 +990,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [supabaseQueryResult, users, queryUserScope, currentUser]);
 
+  const [isQuotaExceeded, setIsQuotaExceeded] = useState<boolean>(() => checkIsQuotaExceeded());
+
+  useEffect(() => {
+    return onQuotaExceededChange(setIsQuotaExceeded);
+  }, []);
+
   const loadUsersData = useCallback(async () => {
+    if (checkIsQuotaExceeded()) return;
     setIsLoading(true);
     try {
       const data = await fetchAllUsers();
@@ -1034,6 +1043,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Lắng nghe thay đổi thời gian thực của danh sách người dùng & telemetry trong cùng 1 onSnapshot để giảm 50% lượt đọc Firestore
   useEffect(() => {
+    if (isQuotaExceeded || !firebaseConfig.autoConnect) return;
     const unsub = subscribeToUsers(
       firebaseConfig,
       (liveUsers) => {
@@ -1046,18 +1056,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     );
     return () => unsub();
-  }, [firebaseConfig]);
+  }, [
+    firebaseConfig.autoConnect,
+    firebaseConfig.projectId,
+    firebaseConfig.collectionName,
+    firebaseConfig.useRealtimeDb,
+    firebaseConfig.databaseURL,
+    isQuotaExceeded,
+  ]);
 
+  const selectedDetailUid = selectedUserForDetail?.id || '';
   useEffect(() => {
-    if (!selectedUserForDetail) {
+    if (!selectedDetailUid || isQuotaExceeded || !firebaseConfig.autoConnect) {
       setDetailTelemetry(null);
       return;
     }
-    const unsub = subscribeToUserTelemetry(firebaseConfig, selectedUserForDetail.id, (data) => {
+    const unsub = subscribeToUserTelemetry(firebaseConfig, selectedDetailUid, (data) => {
       setDetailTelemetry(data);
     });
     return () => unsub();
-  }, [selectedUserForDetail, firebaseConfig]);
+  }, [
+    selectedDetailUid,
+    firebaseConfig.autoConnect,
+    firebaseConfig.projectId,
+    firebaseConfig.collectionName,
+    firebaseConfig.useRealtimeDb,
+    firebaseConfig.databaseURL,
+    isQuotaExceeded,
+  ]);
 
   useEffect(() => {
     if (!selectedUserForDetail) {

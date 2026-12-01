@@ -5,6 +5,8 @@ vi.mock('../src/services/firebase', () => ({
   initializeFirebaseApp: vi.fn(),
   getSavedFirebaseConfig: vi.fn(() => ({})),
   getAppFirestore: vi.fn(() => ({})),
+  checkIsQuotaExceeded: vi.fn(() => false),
+  markQuotaExceeded: vi.fn(() => false),
 }));
 
 const mockDocSnap = {

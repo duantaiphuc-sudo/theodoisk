@@ -36,6 +36,7 @@ interface SidebarProps {
   pendingTasksCount: number;
   totalLogsCount: number;
   isConnected: boolean;
+  isQuotaExceeded?: boolean;
   isPiOnline?: boolean;
   isTelemetryFresh?: boolean;
   isFaceSessionVerified?: boolean;
@@ -68,6 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingTasksCount,
   totalLogsCount,
   isConnected,
+  isQuotaExceeded = false,
   isPiOnline,
   isTelemetryFresh = true,
   isFaceSessionVerified,
@@ -97,6 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const isExpanded = mobileOpen || !collapsed || isHovered;
   const systemStatus = deriveSystemUiStatus({
     isSimulating,
+    isQuotaExceeded,
     connectionStatus: deviceConnectionStatus,
     isFirebaseConnected: isConnected,
     isPiOnline,
@@ -608,6 +611,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </span>
                       <span className="font-semibold text-sky-800 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
                     </>
+                  ) : systemStatus.uiStatus === 'QUOTA_EXCEEDED' ? (
+                    <>
+                      <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span className="font-semibold text-amber-800 text-[11px] truncate">{systemStatus.sidebarLabel}</span>
+                    </>
                   ) : systemStatus.uiStatus === 'UNREACHABLE' ? (
                     <>
                       <WifiOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
@@ -651,6 +659,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       ? 'bg-amber-50 text-amber-800'
                       : systemStatus.uiStatus === 'CHECKING'
                       ? 'bg-sky-50 text-sky-700'
+                      : systemStatus.uiStatus === 'QUOTA_EXCEEDED'
+                      ? 'bg-amber-50 text-amber-800'
                       : systemStatus.uiStatus === 'UNREACHABLE'
                       ? 'bg-rose-50 text-rose-700'
                       : systemStatus.uiStatus === 'OFFLINE'
@@ -668,8 +678,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {!isSimulating && (
                 <div className="flex items-center justify-between px-2 text-[10px] font-medium text-slate-500">
                   <span>Firebase Cloud:</span>
-                  <span className={isConnected ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'}>
-                    {isConnected ? 'Đã kết nối' : 'Mất kết nối'}
+                  <span className={isQuotaExceeded ? 'text-amber-700 font-bold' : isConnected ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'}>
+                    {isQuotaExceeded ? 'Hết hạn mức' : isConnected ? 'Đã kết nối' : 'Mất kết nối'}
                   </span>
                 </div>
               )}
@@ -681,6 +691,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   ? 'Chế độ giả lập Web (SIM)'
                   : systemStatus.uiStatus === 'CHECKING'
                   ? 'Đang kiểm tra kết nối Raspberry Pi 4 (CHECKING)'
+                  : systemStatus.uiStatus === 'QUOTA_EXCEEDED'
+                  ? 'Firebase đã vượt hạn mức — Tạm dừng đồng bộ (QUOTA)'
                   : systemStatus.uiStatus === 'UNREACHABLE'
                   ? 'Firebase Cloud: Chưa kết nối (OFFLINE)'
                   : systemStatus.uiStatus === 'OFFLINE'
@@ -702,6 +714,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-sky-500"></span>
                 </span>
+              ) : systemStatus.uiStatus === 'QUOTA_EXCEEDED' ? (
+                <WifiOff className="w-3.5 h-3.5 text-amber-600" />
               ) : systemStatus.uiStatus === 'UNREACHABLE' ? (
                 <WifiOff className="w-3.5 h-3.5 text-rose-500" />
               ) : systemStatus.uiStatus === 'OFFLINE' ? (

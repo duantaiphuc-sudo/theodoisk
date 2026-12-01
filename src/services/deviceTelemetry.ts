@@ -12,6 +12,10 @@ import { getAuth } from 'firebase/auth';
 import { FirebaseConnectionConfig, HealthTelemetry } from '../types';
 import { initializeFirebaseApp, markQuotaExceeded, checkIsQuotaExceeded, getAppFirestore } from './firebase';
 import {
+  trackListenerInit,
+  trackListenerTeardown,
+} from './firestoreDiagnostics';
+import {
   DEFAULT_PI_OFFLINE_TIMEOUT_SEC,
   extractPiHeartbeatMs,
   isPiStoppedSignal,
@@ -515,13 +519,19 @@ export function subscribeToFirebaseTelemetry(
 
       // 1. Theo dõi bản ghi phân công quyền sở hữu độc quyền của trạm (Assignment)
       const assignmentRef = doc(db, 'devices', effectiveDoc, 'assignment', 'current');
+      trackListenerInit('assignment');
       const unsubAssignment = onSnapshot(
         assignmentRef,
+        { includeMetadataChanges: true },
         snap => {
+          if (snap.metadata?.hasPendingWrites) {
+            return;
+          }
+          const fromCache = Boolean(snap.metadata?.fromCache);
           if (snap.exists()) {
             const aData = snap.data();
             assignedUid = (aData.uid as string) || null;
-          } else {
+          } else if (!fromCache) {
             assignedUid = null;
           }
 
@@ -533,7 +543,7 @@ export function subscribeToFirebaseTelemetry(
           }
         },
         err => {
-          markQuotaExceeded(err);
+          markQuotaExceeded(err, 'assignment');
           if ((err as any)?.code === 'unavailable' || (err as any)?.code === 'resource-exhausted') {
             onError(err);
           }
@@ -542,9 +552,15 @@ export function subscribeToFirebaseTelemetry(
 
       // 2. Theo dõi trạng thái phiên xác thực khuôn mặt SFace của trạm Pi (bao gồm heartbeat khi WAIT_LOGIN)
       const sessionRef = doc(db, 'devices', effectiveDoc, 'session', 'current');
+      trackListenerInit('session');
       const unsubSession = onSnapshot(
         sessionRef,
+        { includeMetadataChanges: true },
         snap => {
+          if (snap.metadata?.hasPendingWrites) {
+            return;
+          }
+          const fromCache = Boolean(snap.metadata?.fromCache);
           if (snap.exists()) {
             const sData = snap.data();
             const stopped = isPiStoppedSignal(sData);
@@ -563,7 +579,7 @@ export function subscribeToFirebaseTelemetry(
               sessionHeartbeatMs = extractPiHeartbeatMs(sData);
               sessionId = sData.sessionId || sData.session_id ? String(sData.sessionId || sData.session_id) : null;
             }
-          } else {
+          } else if (!fromCache) {
             isSessionStopped = false;
             sessionStoppedAtMs = null;
             sessionStatus = 'WAIT_LOGIN';
@@ -614,7 +630,7 @@ export function subscribeToFirebaseTelemetry(
           }
         },
         err => {
-          markQuotaExceeded(err);
+          markQuotaExceeded(err, 'session');
           if ((err as any)?.code === 'unavailable' || (err as any)?.code === 'resource-exhausted') {
             onError(err);
           }
@@ -622,9 +638,14 @@ export function subscribeToFirebaseTelemetry(
       );
 
       // 3. Lắng nghe dữ liệu cảm biến đo đạc từ trạm Pi
+      trackListenerInit('devices');
       const unsubDoc = onSnapshot(
         docRef,
+        { includeMetadataChanges: true },
         snapshot => {
+          if (snapshot.metadata?.hasPendingWrites) {
+            return;
+          }
           if (snapshot.exists()) {
             const raw = snapshot.data();
             lastRawDoc = raw;
@@ -632,12 +653,19 @@ export function subscribeToFirebaseTelemetry(
           }
         },
         error => {
-          markQuotaExceeded(error);
+          markQuotaExceeded(error, 'devices');
           onError(error);
         }
       );
 
+      let tornDown = false;
       activeTelemetryUnsub = () => {
+        if (!tornDown) {
+          tornDown = true;
+          trackListenerTeardown('assignment');
+          trackListenerTeardown('session');
+          trackListenerTeardown('devices');
+        }
         unsubAssignment();
         unsubSession();
         unsubDoc();
@@ -645,7 +673,7 @@ export function subscribeToFirebaseTelemetry(
       return activeTelemetryUnsub;
     }
   } catch (error) {
-    markQuotaExceeded(error);
+    markQuotaExceeded(error, 'devices');
     onError(error as Error);
     return () => {};
   }
@@ -709,32 +737,43 @@ export function subscribeToUserTelemetry(
   userId: string,
   callback: (telemetry: HealthTelemetry | null) => void
 ): () => void {
-  if (checkIsQuotaExceeded()) return () => {};
+  if (!userId || checkIsQuotaExceeded()) return () => {};
   try {
     const app = initializeFirebaseApp(config);
     const db = getFirestore(app);
     const userRef = doc(db, 'users', userId);
+    trackListenerInit('users');
+    let tornDown = false;
     const unsub = onSnapshot(
       userRef,
+      { includeMetadataChanges: true },
       snap => {
+        if (snap.metadata?.hasPendingWrites) return;
+        const fromCache = Boolean(snap.metadata?.fromCache);
         if (snap.exists()) {
           const data = snap.data();
-          const norm = normalizeTelemetry(data, data.device || `Tài khoản ${userId}`);
+          const norm = normalizeTelemetry(data, data.deviceId || data.device || `Tài khoản ${userId}`);
           if (norm.bpm <= 0 || norm.spo2 <= 0) {
             return;
           }
           callback(norm);
-        } else {
+        } else if (!fromCache) {
           callback(null);
         }
       },
       err => {
-        markQuotaExceeded(err);
+        markQuotaExceeded(err, 'users');
       }
     );
-    return unsub;
+    return () => {
+      if (!tornDown) {
+        tornDown = true;
+        trackListenerTeardown('users');
+      }
+      unsub();
+    };
   } catch (err) {
-    markQuotaExceeded(err);
+    markQuotaExceeded(err, 'users');
     return () => {};
   }
 }
@@ -748,13 +787,17 @@ export function subscribeToAllUsersTelemetry(
     const app = initializeFirebaseApp(config);
     const db = getFirestore(app);
     const usersCol = collection(db, 'users');
+    trackListenerInit('users');
+    let tornDown = false;
     const unsub = onSnapshot(
       usersCol,
+      { includeMetadataChanges: true },
       snap => {
+        if (snap.metadata?.hasPendingWrites) return;
         const map: Record<string, HealthTelemetry> = {};
         snap.forEach(d => {
           const data = d.data();
-          const norm = normalizeTelemetry(data, data.device || `Tài khoản ${d.id}`);
+          const norm = normalizeTelemetry(data, data.deviceId || data.device || `Tài khoản ${d.id}`);
           map[d.id] = norm;
           if (data.id) map[data.id] = norm;
           if (data.userId) map[data.userId] = norm;
@@ -763,12 +806,18 @@ export function subscribeToAllUsersTelemetry(
         callback(map);
       },
       err => {
-        markQuotaExceeded(err);
+        markQuotaExceeded(err, 'users');
       }
     );
-    return unsub;
+    return () => {
+      if (!tornDown) {
+        tornDown = true;
+        trackListenerTeardown('users');
+      }
+      unsub();
+    };
   } catch (err) {
-    markQuotaExceeded(err);
+    markQuotaExceeded(err, 'users');
     return () => {};
   }
 }

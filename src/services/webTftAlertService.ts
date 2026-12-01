@@ -20,7 +20,18 @@
  */
 
 import { doc, setDoc, serverTimestamp, onSnapshot, type Unsubscribe } from 'firebase/firestore';
-import { initializeFirebaseApp, getSavedFirebaseConfig, getAppFirestore } from './firebase';
+import {
+  initializeFirebaseApp,
+  getSavedFirebaseConfig,
+  getAppFirestore,
+  checkIsQuotaExceeded,
+  markQuotaExceeded,
+} from './firebase';
+import {
+  trackFirestoreOp,
+  trackListenerInit,
+  trackListenerTeardown,
+} from './firestoreDiagnostics';
 
 export type TftStatusCode = 0 | 3 | 4;
 export type TftBasePostureStatus = 0 | 1;
@@ -54,20 +65,27 @@ function getFirestoreDb() {
  */
 export function watchDeviceAssignment(
   deviceId: string,
-  onAssignmentChange: (data: { uid: string; assignment_id: string } | null) => void
+  onAssignmentChange: (data: { uid: string; assignment_id: string } | null) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
   const cleanDevice = (deviceId || '').trim();
-  if (!cleanDevice) {
-    onAssignmentChange(null);
+  if (!cleanDevice || checkIsQuotaExceeded()) {
+    if (!cleanDevice) onAssignmentChange(null);
     return () => {};
   }
 
   try {
     const db = getFirestoreDb();
     const assignmentRef = doc(db, 'devices', cleanDevice, 'assignment', 'current');
-    return onSnapshot(
+    trackListenerInit('assignment');
+    let tornDown = false;
+    const unsub = onSnapshot(
       assignmentRef,
+      { includeMetadataChanges: true },
       snap => {
+        if (snap.metadata?.hasPendingWrites) {
+          return;
+        }
         if (snap.exists()) {
           const d = snap.data();
           if (d?.assignment_id && d?.uid) {
@@ -75,15 +93,28 @@ export function watchDeviceAssignment(
             return;
           }
         }
-        onAssignmentChange(null);
+        // Only report unassigned if confirmed by server (not from stale/empty cache)
+        if (!snap.metadata?.fromCache) {
+          onAssignmentChange(null);
+        }
       },
       err => {
+        markQuotaExceeded(err, 'assignment');
         console.warn('[WebTFT] watchDeviceAssignment error:', err);
-        onAssignmentChange(null);
+        onError?.(err);
       }
     );
+    return () => {
+      if (!tornDown) {
+        tornDown = true;
+        trackListenerTeardown('assignment');
+      }
+      unsub();
+    };
   } catch (e) {
+    markQuotaExceeded(e, 'assignment');
     console.warn('[WebTFT] Failed to init watchDeviceAssignment:', e);
+    onError?.(e as Error);
     return () => {};
   }
 }
@@ -96,13 +127,14 @@ export async function pushWebTftAlert(
   payload: WebTftAlertPayload
 ): Promise<boolean> {
   const cleanDevice = (deviceId || '').trim();
-  if (!cleanDevice || !payload.uid || !payload.assignment_id) {
+  if (!cleanDevice || !payload.uid || !payload.assignment_id || checkIsQuotaExceeded()) {
     return false;
   }
 
   try {
     const db = getFirestoreDb();
     const docRef = doc(db, 'devices', cleanDevice, 'web_display', 'current');
+    trackFirestoreOp('tft', 'setDoc');
     await setDoc(docRef, {
       uid: payload.uid,
       assignment_id: payload.assignment_id,
@@ -112,6 +144,7 @@ export async function pushWebTftAlert(
     });
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'tft');
     console.warn('[WebTFT] pushWebTftAlert error:', err);
     return false;
   }

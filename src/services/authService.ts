@@ -11,8 +11,18 @@ import {
   ConfirmationResult
 } from 'firebase/auth';
 import { getFirestore, doc, setDoc, getDocs, collection, deleteDoc } from 'firebase/firestore';
-import { initializeFirebaseApp, getSavedFirebaseConfig } from './firebase';
+import {
+  initializeFirebaseApp,
+  getSavedFirebaseConfig,
+  checkIsQuotaExceeded,
+  markQuotaExceeded,
+} from './firebase';
 import { assignDeviceToUser } from './adminDeviceAssignmentService';
+import {
+  trackFirestoreOp,
+  trackProfileSync,
+  recordAssignmentTransition,
+} from './firestoreDiagnostics';
 
 export { assignDeviceToUser } from './adminDeviceAssignmentService';
 
@@ -91,7 +101,6 @@ export function getCurrentUser(): AuthUser | null {
       const strictlyRoleUser = enforceStrictRole(u);
       if (strictlyRoleUser.role !== u.role) {
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(strictlyRoleUser));
-        syncUserProfileToFirestore(strictlyRoleUser).catch(() => {});
       }
       return strictlyRoleUser;
     }
@@ -101,14 +110,17 @@ export function getCurrentUser(): AuthUser | null {
   return null;
 }
 
-export function saveCurrentUser(user: AuthUser): void {
+export function saveCurrentUserLocal(user: AuthUser): void {
   try {
     const strictlyRoleUser = enforceStrictRole(user);
     localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(strictlyRoleUser));
-    syncUserProfileToFirestore(strictlyRoleUser).catch(() => {});
   } catch (e) {
-    console.error('Failed to save authenticated user:', e);
+    console.error('Failed to save authenticated user locally:', e);
   }
+}
+
+export function saveCurrentUser(user: AuthUser): void {
+  saveCurrentUserLocal(user);
 }
 
 export function logout(): void {
@@ -123,6 +135,16 @@ export function logout(): void {
   }
 }
 
+const lastSyncedProfileFingerprintByUid = new Map<string, string>();
+
+export function resetProfileSyncCache(uid?: string): void {
+  if (uid) {
+    lastSyncedProfileFingerprintByUid.delete(uid);
+  } else {
+    lastSyncedProfileFingerprintByUid.clear();
+  }
+}
+
 export async function syncUserProfileToFirestore(user: AuthUser): Promise<void> {
   try {
     const currentList = getLocalUsersCache();
@@ -134,15 +156,16 @@ export async function syncUserProfileToFirestore(user: AuthUser): Promise<void> 
     }
     saveLocalUsersCache(currentList);
 
-    const config = getSavedFirebaseConfig();
-    const app = initializeFirebaseApp(config);
-    const db = getFirestore(app);
-    const userRef = doc(db, 'users', user.id);
-    await setDoc(userRef, {
+    if (!user.id || checkIsQuotaExceeded()) {
+      trackProfileSync(true);
+      return;
+    }
+
+    // Rule A: Profile sync MUST NEVER write device, deviceId, assignment_id, or authorization fields (role/isAdmin)
+    const profilePayload = {
       uid: user.id,
       email: user.email,
       fullName: user.fullName,
-      role: user.role,
       department: user.department || 'Nhân viên Văn Phòng IoT',
       avatar: user.avatar || '',
       phoneNumber: user.phoneNumber || '',
@@ -152,18 +175,37 @@ export async function syncUserProfileToFirestore(user: AuthUser): Promise<void> 
       weight: Number(user.weight) || 65,
       maxSittingHours: Number(user.maxSittingHours) || 6,
       healthNotes: user.healthNotes || '',
+      medicalConditions: Array.isArray(user.medicalConditions) ? user.medicalConditions : [],
       status: user.status || 'active',
-      isOnline: Boolean(user.isOnline),
-      currentPresence: user.isOnline ? 'Present' : 'Away',
-      currentPosture: user.currentPosture || 'waiting',
-      currentPostureText: user.currentPostureText || '– Chờ kết nối',
-      device: user.device || '',
-      deviceId: user.deviceId || user.device || '',
-      lastActive: new Date().toISOString(),
-      lastLogin: user.lastLogin || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
+      lastLogin: user.lastLogin || '',
+    };
+
+    const fingerprint = JSON.stringify(profilePayload);
+    if (lastSyncedProfileFingerprintByUid.get(user.id) === fingerprint) {
+      trackProfileSync(true);
+      return;
+    }
+
+    const config = getSavedFirebaseConfig();
+    const app = initializeFirebaseApp(config);
+    const db = getFirestore(app);
+    const userRef = doc(db, 'users', user.id);
+
+    trackFirestoreOp('auth', 'setDoc');
+    trackProfileSync(false);
+
+    await setDoc(
+      userRef,
+      {
+        ...profilePayload,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    lastSyncedProfileFingerprintByUid.set(user.id, fingerprint);
   } catch (err) {
+    markQuotaExceeded(err, 'auth');
     console.warn('Lỗi đồng bộ hồ sơ user lên Firestore:', err);
   }
 }
@@ -225,11 +267,16 @@ export async function fetchAllUsers(): Promise<AuthUser[]> {
   // Nạp danh sách đã lưu cục bộ
   localList.forEach(u => addOrMerge(u));
 
+  if (checkIsQuotaExceeded()) {
+    return Array.from(userMap.values()).map(enforceStrictRole);
+  }
+
   try {
     const config = getSavedFirebaseConfig();
     const app = initializeFirebaseApp(config);
     const db = getFirestore(app);
     const usersColl = collection(db, 'users');
+    trackFirestoreOp('auth', 'getDocs');
     const snap = await getDocs(usersColl);
 
     if (!snap.empty) {
@@ -239,11 +286,6 @@ export async function fetchAllUsers(): Promise<AuthUser[]> {
         const data = d.data();
         const docEmail = data.email ? String(data.email).trim() : '';
         const docFullName = data.fullName ? String(data.fullName).trim() : '';
-
-        // Tự động đồng bộ và sửa lại doc Firestore nếu trùng UID tài khoản admin hiện tại mà thiếu info
-        if (current && d.id === current.id && (!docEmail || !docFullName)) {
-          syncUserProfileToFirestore(current).catch(() => {});
-        }
 
         // Bỏ qua doc không có email hợp lệ hoặc email mặc định theodoisk.com
         if (!docEmail || !docEmail.includes('@') || docEmail.endsWith('@theodoisk.com')) {
@@ -255,6 +297,7 @@ export async function fetchAllUsers(): Promise<AuthUser[]> {
         const lastActiveTime = data.lastActive ? new Date(data.lastActive).getTime() : 0;
         const HEARTBEAT_WINDOW_MS = 75 * 1000; // 75 giây: khớp heartbeat 30s của Web + sai số trễ mạng/tab nền
         const isOnline = Boolean(data.isOnline) && (lastActiveTime > 0 ? (now - lastActiveTime) < HEARTBEAT_WINDOW_MS : false);
+        const resolvedDev = String(data.deviceId || data.device || '').trim();
 
         addOrMerge({
           id: d.id,
@@ -278,8 +321,8 @@ export async function fetchAllUsers(): Promise<AuthUser[]> {
           currentPresence: isOnline ? 'Present' : 'Away',
           currentPosture: data.currentPosture || 'waiting',
           currentPostureText: data.currentPostureText || '– Chờ kết nối',
-          device: data.device || '',
-          deviceId: data.deviceId || data.device || '',
+          device: resolvedDev,
+          deviceId: resolvedDev,
           sittingMinutes: Number(data.sittingMinutes) || 0,
           bpm: Number(data.bpm) || 0,
           spo2: Number(data.spo2) || 0,
@@ -290,6 +333,7 @@ export async function fetchAllUsers(): Promise<AuthUser[]> {
       }
     }
   } catch (e) {
+    markQuotaExceeded(e, 'auth');
     console.warn('Không thể tải danh sách users từ Firestore (sử dụng bộ nhớ cục bộ):', e);
   }
 
@@ -299,6 +343,7 @@ export async function fetchAllUsers(): Promise<AuthUser[]> {
 }
 
 export async function adminUpdateUser(updatedUser: AuthUser): Promise<boolean> {
+  if (checkIsQuotaExceeded()) return false;
   try {
     const strictlyRoleUser = enforceStrictRole(updatedUser);
     const list = getLocalUsersCache();
@@ -312,16 +357,24 @@ export async function adminUpdateUser(updatedUser: AuthUser): Promise<boolean> {
 
     const current = getCurrentUser();
     if (current && current.id === strictlyRoleUser.id) {
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(strictlyRoleUser));
+      saveCurrentUserLocal({
+        ...strictlyRoleUser,
+        device: current.device,
+        deviceId: current.deviceId,
+      });
     }
 
     const config = getSavedFirebaseConfig();
     const app = initializeFirebaseApp(config);
     const db = getFirestore(app);
     const sanitizedUser: Record<string, any> = {};
+    // Rule A: device/deviceId assignment must only be mutated via adminDeviceAssignmentService
     for (const [k, v] of Object.entries(strictlyRoleUser)) {
-      if (v !== undefined) sanitizedUser[k] = v;
+      if (v !== undefined && k !== 'device' && k !== 'deviceId') {
+        sanitizedUser[k] = v;
+      }
     }
+    trackFirestoreOp('auth', 'setDoc');
     await setDoc(doc(db, 'users', strictlyRoleUser.id), {
       ...sanitizedUser,
       updatedAt: new Date().toISOString()
@@ -329,14 +382,17 @@ export async function adminUpdateUser(updatedUser: AuthUser): Promise<boolean> {
 
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'auth');
     console.error('Lỗi adminUpdateUser:', err);
     return false;
   }
 }
 
 export async function adminAssignDevice(userId: string, device: string): Promise<boolean> {
+  if (checkIsQuotaExceeded()) return false;
   try {
     const cleanDevice = device ? device.trim() : '';
+    const prevCurrent = getCurrentUser();
 
     // Thực hiện gán thiết bị bằng Firestore Transaction kèm assignment_id mới authoritative
     await assignDeviceToUser(userId, cleanDevice);
@@ -360,27 +416,51 @@ export async function adminAssignDevice(userId: string, device: string): Promise
     }
     saveLocalUsersCache(list);
 
-    // 3. Đồng bộ phiên đăng nhập hiện tại nếu bị ảnh hưởng
-    const current = getCurrentUser();
+    // 3. Đồng bộ phiên đăng nhập hiện tại nếu bị ảnh hưởng (chỉ localStorage, không write lại Firestore)
+    const current = prevCurrent;
     if (current) {
       if (current.id === userId) {
         const updatedCurrent = { ...current, device: cleanDevice, deviceId: cleanDevice };
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(updatedCurrent));
+        saveCurrentUserLocal(updatedCurrent);
+        recordAssignmentTransition({
+          beforeDevice: current.device || '',
+          beforeDeviceId: current.deviceId || '',
+          afterDevice: cleanDevice,
+          afterDeviceId: cleanDevice,
+          source: 'ADMIN_ACTION',
+          hasPendingWrites: false,
+          fromCache: false,
+          verificationState: cleanDevice ? 'VERIFIED' : 'UNASSIGNED',
+          reason: cleanDevice ? 'ADMIN_ASSIGN_SELF' : 'ADMIN_REVOKE_SELF',
+        });
       } else if (cleanDevice && (current.device === cleanDevice || current.deviceId === cleanDevice)) {
         // Tài khoản hiện tại bị tước quyền gán thiết bị
         const updatedCurrent = { ...current, device: '', deviceId: '' };
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(updatedCurrent));
+        saveCurrentUserLocal(updatedCurrent);
+        recordAssignmentTransition({
+          beforeDevice: current.device || '',
+          beforeDeviceId: current.deviceId || '',
+          afterDevice: '',
+          afterDeviceId: '',
+          source: 'ADMIN_ACTION',
+          hasPendingWrites: false,
+          fromCache: false,
+          verificationState: 'UNASSIGNED',
+          reason: 'ADMIN_REASSIGNED_TO_OTHER_USER',
+        });
       }
     }
 
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'assignment');
     console.error('Lỗi adminAssignDevice (assignDeviceToUser):', err);
     return false;
   }
 }
 
 export async function adminDeleteUser(userId: string): Promise<boolean> {
+  if (checkIsQuotaExceeded()) return false;
   try {
     const list = getLocalUsersCache().filter(u => u.id !== userId);
     saveLocalUsersCache(list);
@@ -388,15 +468,18 @@ export async function adminDeleteUser(userId: string): Promise<boolean> {
     const config = getSavedFirebaseConfig();
     const app = initializeFirebaseApp(config);
     const db = getFirestore(app);
+    trackFirestoreOp('auth', 'deleteDoc');
     await deleteDoc(doc(db, 'users', userId));
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'auth');
     console.error('Lỗi adminDeleteUser:', err);
     return false;
   }
 }
 
 export async function adminCreateUser(newUser: AuthUser): Promise<boolean> {
+  if (checkIsQuotaExceeded()) return false;
   try {
     const list = getLocalUsersCache();
     list.push(newUser);
@@ -409,6 +492,7 @@ export async function adminCreateUser(newUser: AuthUser): Promise<boolean> {
     for (const [k, v] of Object.entries(newUser)) {
       if (v !== undefined) sanitizedNewUser[k] = v;
     }
+    trackFirestoreOp('auth', 'setDoc');
     await setDoc(doc(db, 'users', newUser.id), {
       ...sanitizedNewUser,
       createdAt: new Date().toISOString(),
@@ -417,6 +501,7 @@ export async function adminCreateUser(newUser: AuthUser): Promise<boolean> {
 
     return true;
   } catch (err) {
+    markQuotaExceeded(err, 'auth');
     console.error('Lỗi adminCreateUser:', err);
     return false;
   }
@@ -692,12 +777,17 @@ export async function refreshCurrentUserClaims(): Promise<AuthUser | null> {
     const isAdmin = Boolean(tokenResult.claims.admin === true);
     const current = getCurrentUser();
     if (current && current.id === fbUser.uid) {
-      const updated: AuthUser = {
-        ...current,
-        role: isAdmin ? 'admin' : (current.role === 'admin' ? 'employee' : current.role),
-      };
-      saveCurrentUser(updated);
-      return updated;
+      const nextRole: UserRole = isAdmin ? 'admin' : (current.role === 'admin' ? 'employee' : current.role);
+      if (nextRole !== current.role) {
+        const updated: AuthUser = {
+          ...current,
+          role: nextRole,
+        };
+        // Rule A: ONLY update local cache; NEVER write full profile back to Firestore
+        saveCurrentUserLocal(updated);
+        return updated;
+      }
+      return current;
     }
   } catch (e) {
     console.warn('Lỗi làm mới token claim:', e);

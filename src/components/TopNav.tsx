@@ -24,6 +24,7 @@ interface TopNavProps {
   onOpenMobileMenu: () => void;
   currentUser: AuthUser;
   isConnected: boolean;
+  isQuotaExceeded?: boolean;
   isPiOnline?: boolean;
   isTelemetryFresh?: boolean;
   isFaceSessionVerified?: boolean;
@@ -50,6 +51,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   onOpenMobileMenu,
   currentUser,
   isConnected,
+  isQuotaExceeded = false,
   isPiOnline,
   isTelemetryFresh = true,
   isFaceSessionVerified,
@@ -73,6 +75,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   const isManager = currentUser?.role === 'admin' || currentUser?.role === 'manager';
   const systemStatus = deriveSystemUiStatus({
     isSimulating,
+    isQuotaExceeded,
     connectionStatus: deviceConnectionStatus,
     isFirebaseConnected: isConnected,
     isPiOnline,
@@ -163,6 +166,14 @@ export const TopNav: React.FC<TopNavProps> = ({
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-600"></span>
                 </span>
+                <span>{systemStatus.topNavLabel}</span>
+              </span>
+            ) : systemStatus.uiStatus === 'QUOTA_EXCEEDED' ? (
+              <span
+                className="flex items-center gap-1.5 text-amber-800 font-extrabold whitespace-nowrap"
+                title="Firebase đã vượt hạn mức — Tạm dừng đồng bộ"
+              >
+                <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                 <span>{systemStatus.topNavLabel}</span>
               </span>
             ) : systemStatus.uiStatus === 'UNREACHABLE' ? (
